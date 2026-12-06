@@ -20,9 +20,9 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
 - A **Chromium-based browser** (Chrome, Edge, Brave, …). WebHID is **not**
   available in Firefox or Safari.
 - A **secure context**: the deployed HTTPS site, or `http://localhost` in dev.
-- The keyboard connected via **USB-C (wired)**. Configuration over the 2.4GHz
-  dongle / Bluetooth is **not supported** — switch the keyboard to wired mode to
-  change settings (you can still type wirelessly the rest of the time).
+- The keyboard connected via **USB-C (wired)**, or plugged into the
+  **2.4 GHz dongle** — lighting, clock sync and the sleep timer all work over
+  the dongle. Bluetooth is **not** supported.
 
 ### Linux permissions (udev)
 
@@ -32,6 +32,8 @@ probably lacks permission for the raw HID node. Create a udev rule:
 ```
 # /etc/udev/rules.d/99-ajazz-ak820pro.rules
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8009", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="800a", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fdfd", MODE="0660", GROUP="input", TAG+="uaccess"
 ```
 
 Then reload and replug:
@@ -68,7 +70,10 @@ GitHub and connect the repo on Netlify; it reads `.node-version` for Node 26.
 All control traffic is sent as 64-byte **unnumbered HID feature reports**
 (report ID `0x00`) to the keyboard's vendor control collection
 (`usagePage 0xFF13`, interface 3). Each setting is applied as a short sequence:
-`reset → configure → (read-back) → data → save → (read-back)`.
+`reset → configure → (read-back) → data → save → (read-back)`. Over the
+2.4 GHz dongle the app instead sends 32-byte output reports on usage page
+`0xFF60` (`src/lib/wireless-protocol.ts`), and some wired units speak a
+64-byte `0xAA` output-report protocol (`src/lib/vendor-protocol.ts`).
 
 - `src/lib/protocol.ts` — pure packet builders (no DOM).
 - `src/lib/device.ts` — WebHID connect + high-level `syncTime` / `setLightingMode`
@@ -81,7 +86,8 @@ All control traffic is sent as 64-byte **unnumbered HID feature reports**
   and reverse-engineering it would require capturing the Windows software's USB
   traffic. The LCD clock still works via clock sync.
 - **Key remapping / macros** — not yet decoded for this model.
-- **Dongle/Bluetooth configuration** — wired USB-C only.
+- **Bluetooth configuration** — the 2.4 GHz dongle covers lighting, clock sync
+  and the sleep timer, but Bluetooth is not supported.
 
 ## Credits
 

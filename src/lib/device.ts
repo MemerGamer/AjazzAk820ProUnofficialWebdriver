@@ -69,6 +69,19 @@ let reportLength = DEFAULT_REPORT_LENGTH
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * Serialize outgoing reports across all transports: the 1 Hz wireless clock
+ * sync must not interleave with a user action's command sequence (e.g. the
+ * legacy reset → configure → data → save run) on the same interface. A failed
+ * job rejects its caller but does not stall the queue.
+ */
+let sendChain: Promise<unknown> = Promise.resolve()
+function enqueueSend<T>(job: () => Promise<T>): Promise<T> {
+  const result = sendChain.then(job, job)
+  sendChain = result.catch(() => {})
+  return result
+}
+
 export const isWebHIDSupported = () =>
   typeof navigator !== 'undefined' && 'hid' in navigator
 
@@ -83,10 +96,14 @@ function usagePageOf(d: HIDDevice): number {
 }
 
 /**
- * Largest output-report payload size (bytes) advertised by the descriptor.
- * `sendReport` requires exactly this many bytes.
+ * Largest output-report payload size (bytes) advertised by the descriptor,
+ * or 0 when the interface has no output reports (input-only nodes fail the
+ * `>= 8` vendor-fallback check below). `sendReport` requires exactly as many
+ * bytes as the chosen interface advertises; where a frame is built without a
+ * known report size, the protocol defaults apply (`DEFAULT_REPORT_LENGTH` /
+ * `WIRELESS_REPORT_LENGTH`). Exported for unit tests.
  */
-function outputReportLength(d: HIDDevice): number {
+export function outputReportLength(d: HIDDevice): number {
   let max = 0
   for (const c of d.collections ?? []) {
     for (const r of c.outputReports ?? []) {
@@ -98,12 +115,12 @@ function outputReportLength(d: HIDDevice): number {
       }
     }
   }
-  return max || DEFAULT_REPORT_LENGTH
+  return max
 }
 
-/** True for any granted interface of the 2.4 GHz dongle. */
-function isDongleNode(d: HIDDevice): boolean {
-  return d.productId === PRODUCT_ID_DONGLE
+/** True for any granted interface of the 2.4 GHz dongle. Exported for tests. */
+export function isDongleNode(d: HIDDevice): boolean {
+  return d.vendorId === VENDOR_ID && d.productId === PRODUCT_ID_DONGLE
 }
 
 /** Probe the dongle's control interface with GET_DEVICE_INFO. */
@@ -244,7 +261,9 @@ export async function connect(): Promise<HIDDevice> {
   if (!chosen.opened) await chosen.open()
   device = chosen
   transport = legacy ? 'legacy' : wireless ? 'wireless' : 'vendor'
-  reportLength = outputReportLength(chosen)
+  // 0 means the interface advertises no output reports; frame builders then
+  // fall back to the protocol default (32 wireless / 64 wired).
+  reportLength = outputReportLength(chosen) || DEFAULT_REPORT_LENGTH
   return device
 }
 
@@ -265,8 +284,10 @@ function requireDevice(): HIDDevice {
 // --- Legacy transport (`0x04` feature reports, wired USB) ---
 
 async function send(d: HIDDevice, payload: Uint8Array<ArrayBuffer>): Promise<void> {
-  await d.sendFeatureReport(REPORT_ID, payload)
-  await wait(USB_PROCESSING_MS)
+  await enqueueSend(async () => {
+    await d.sendFeatureReport(REPORT_ID, payload)
+    await wait(USB_PROCESSING_MS)
+  })
 }
 
 /** Read-back handshake mirrors the reference tools; failure is non-fatal. */
@@ -292,28 +313,30 @@ async function sendVendor(
   expectedCmd: number,
   timeoutMs = VENDOR_ACK_TIMEOUT_MS,
 ): Promise<void> {
-  const ack = new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      d.removeEventListener('inputreport', onReport)
-      resolve()
-    }, timeoutMs)
-    function onReport(ev: HIDInputReportEvent) {
-      const data = new Uint8Array(
-        ev.data.buffer,
-        ev.data.byteOffset,
-        ev.data.byteLength,
-      )
-      if (data[0] !== MAGIC_IN || data[1] !== expectedCmd) return
-      clearTimeout(timer)
-      d.removeEventListener('inputreport', onReport)
-      resolve()
-    }
-    d.addEventListener('inputreport', onReport)
-  })
+  await enqueueSend(async () => {
+    const ack = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        d.removeEventListener('inputreport', onReport)
+        resolve()
+      }, timeoutMs)
+      function onReport(ev: HIDInputReportEvent) {
+        const data = new Uint8Array(
+          ev.data.buffer,
+          ev.data.byteOffset,
+          ev.data.byteLength,
+        )
+        if (data[0] !== MAGIC_IN || data[1] !== expectedCmd) return
+        clearTimeout(timer)
+        d.removeEventListener('inputreport', onReport)
+        resolve()
+      }
+      d.addEventListener('inputreport', onReport)
+    })
 
-  await d.sendReport(REPORT_ID, frame)
-  await ack
-  await wait(10)
+    await d.sendReport(REPORT_ID, frame)
+    await ack
+    await wait(10)
+  })
 }
 
 /** True when the active interface supports clock + sleep commands. */
@@ -332,8 +355,10 @@ async function sendWireless(
   d: HIDDevice,
   frame: Uint8Array<ArrayBuffer>,
 ): Promise<void> {
-  await d.sendReport(REPORT_ID, frame)
-  await wait(10)
+  await enqueueSend(async () => {
+    await d.sendReport(REPORT_ID, frame)
+    await wait(10)
+  })
 }
 
 // --- Public operations ---
