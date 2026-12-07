@@ -49,6 +49,21 @@
     ]
   },
   "overrides": {
-    "postcss-selector-parser": "6.1.5"
+    "postcss-selector-parser": "6.1.5",
+    "@netlify/edge-bundler": {
+      "tar": "^8.0.2"
+    },
+    "@mapbox/node-pre-gyp": {
+      "tar": "^8.0.2"
+    },
+    "@vercel/nft": {
+      "glob": "^14.0.6"
+    },
+    "@netlify/zip-it-and-ship-it": {
+      "minimatch": "^11.0.10"
+    },
+    "readdir-glob": {
+      "minimatch": "^11.0.10"
+    }
   }
 }
