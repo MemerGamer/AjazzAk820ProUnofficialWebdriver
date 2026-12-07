@@ -171,9 +171,8 @@ Spotify) into a private sink and pick its monitor as the input device:
 ```sh
 pactl load-module module-null-sink sink_name=ajazz_music \
     sink_properties=device.description=Ajazz-Music
-pactl load-module module-loopback source=ajazz_music.monitor \
-    sink=@DEFAULT_SINK@    # keeps Spotify audible for you
-pactl list sink-inputs | grep -i spotify   # find its stream INDEX
+pactl load-module module-loopback source=ajazz_music.monitor   # keeps Spotify audible for you
+pactl list sink-inputs | grep -E 'Sink Input #|application.name'   # INDEX = the # above "Spotify"
 pactl move-sink-input INDEX ajazz_music    # send only Spotify there
 ```
 
