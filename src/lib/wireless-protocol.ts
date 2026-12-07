@@ -44,6 +44,13 @@ export const WirelessCmd = {
   SYNC_TIME: 0x0c,
   /** ~1 Hz keep-alive; the dongle echoes it. */
   PING: 0x20,
+  /**
+   * Firmware music spectrum: the host streams 21 bar heights and the
+   * keyboard draws the bars itself. Observed as the official driver's
+   * "espectro de música" over the dongle (gha-projects/ak820-mac,
+   * `docs/receptor-24g.md`); not captured from the Windows driver directly.
+   */
+  MUSIC_SPECTRUM: 0x0b,
 } as const
 
 /** Sum of the first 31 bytes, truncated to one byte. */
@@ -125,6 +132,27 @@ export function wirelessLightingPayload({
   p[13] = 0
   p[14] = 0xaa
   p[15] = 0x55
+  return p
+}
+
+/**
+ * 24-byte `MUSIC_SPECTRUM` payload: `[style, 0, 0, ...21 bar heights]`.
+ *
+ * Documented in gha-projects/ak820-mac (`ak820.py`): each height is how many
+ * of the 6 keyboard rows light up in that column (0–6), not an intensity.
+ * `style` is one of the firmware's 11 music colour schemes; bytes 1–2
+ * (background colour / background brightness) are sent as zero, matching the
+ * reference implementation.
+ */
+export function wirelessMusicSpectrumPayload(
+  style: number,
+  heights: number[],
+): Uint8Array<ArrayBuffer> {
+  const p = new Uint8Array(24)
+  p[0] = style & 0xff
+  for (let i = 0; i < 21; i++) {
+    p[3 + i] = Math.max(0, Math.min(6, Math.round(heights[i] ?? 0))) & 0xff
+  }
   return p
 }
 

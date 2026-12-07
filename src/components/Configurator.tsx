@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AudioLines,
   Clock,
   Keyboard,
   Lightbulb,
@@ -7,12 +8,16 @@ import {
   Plug,
   PlugZap,
   RefreshCw,
+  Square,
 } from 'lucide-react'
 import {
   connect,
   disconnect,
   isWebHIDSupported,
   isWirelessTransport,
+  onDisconnected,
+  sendLiveFrame,
+  sendMusicSpectrum,
   setLightingMode,
   setSleepTimer,
   supportsClockAndSleep,
@@ -33,14 +38,31 @@ import {
   useSleepTimer,
   type LightingState,
 } from '../lib/use-lighting'
+import {
+  DONGLE_MUSIC_STYLES,
+  HOST_MUSIC_STYLES,
+  MUSIC_FRAME_INTERVAL_MS,
+  readBands,
+  startAudioCapture,
+  startMusicLoop,
+  type AudioCapture,
+  type AudioSource,
+} from '../lib/music-stream'
+import { buildMusicKeys, type HostStyle } from '../lib/music-engine'
+import { getKeys } from '../lib/keyboard-layout'
+import { packLiveColors } from '../lib/music-protocol'
 import { KeyboardPreview } from './KeyboardPreview'
 
-type TabId = 'clock' | 'lighting' | 'sleep'
+// Key geometry for the wired per-key equalizer (pure, deterministic).
+const MUSIC_KEYS = buildMusicKeys(getKeys())
+
+type TabId = 'clock' | 'lighting' | 'music' | 'sleep'
 type Status = { kind: 'idle' | 'busy' | 'ok' | 'error'; message: string }
 
 const TABS: { id: TabId; label: string; icon: typeof Clock }[] = [
   { id: 'clock', label: 'Clock', icon: Clock },
   { id: 'lighting', label: 'Lighting', icon: Lightbulb },
+  { id: 'music', label: 'Music', icon: AudioLines },
   { id: 'sleep', label: 'Sleep', icon: Moon },
 ]
 
@@ -56,6 +78,74 @@ export function Configurator() {
 
   const { lighting, setLighting } = useLighting()
   const [sleep, setSleep] = useSleepTimer()
+
+  // --- Music mode state (opt-in; see MusicPanel) ---
+  const [musicActive, setMusicActive] = useState(false)
+  const audioRef = useRef<AudioCapture | null>(null)
+  const stopLoopRef = useRef<(() => void) | null>(null)
+
+  /** Stop the music loop and close the audio stream (no device I/O). */
+  function haltMusic() {
+    stopLoopRef.current?.()
+    stopLoopRef.current = null
+    audioRef.current?.close()
+    audioRef.current = null
+    setMusicActive(false)
+  }
+
+  async function handleMusicStart(source: AudioSource, style: string) {
+    setStatus({ kind: 'busy', message: 'Starting music mode — approve the audio prompt…' })
+    try {
+      const capture = await startAudioCapture(source)
+      audioRef.current = capture
+      stopLoopRef.current = startMusicLoop({
+        transport: wireless ? 'wireless' : 'legacy',
+        keys: MUSIC_KEYS,
+        hostStyle: style as HostStyle,
+        baseColor: hexToRgb(lighting.color),
+        dongleStyle: Number(style),
+        getBands: () => readBands(capture.analyser),
+        sendWired: async (colors) => {
+          await sendLiveFrame(packLiveColors(colors))
+        },
+        sendDongle: async (dongle, heights) => {
+          await sendMusicSpectrum(dongle, heights)
+        },
+      })
+      setMusicActive(true)
+      setStatus({
+        kind: 'ok',
+        message: `Music mode running (${MUSIC_FRAME_INTERVAL_MS} ms per frame). Click Stop to restore your lighting.`,
+      })
+    } catch (err) {
+      haltMusic()
+      setStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  /** Send the given lighting state to the keyboard (used to undo music mode). */
+  function applyLighting(state: LightingState) {
+    const [r, g, b] = hexToRgb(state.color)
+    return setLightingMode({
+      mode: LightingModes[state.mode],
+      r,
+      g,
+      b,
+      rainbow: state.rainbow,
+      brightness: state.brightness,
+      speed: state.speed,
+      direction: Directions[state.direction],
+    })
+  }
+
+  async function handleMusicStop() {
+    haltMusic()
+    // Restore the lighting the UI currently shows (single settings write).
+    await run('Restoring lighting', () => applyLighting(lighting))
+  }
 
   // WebHID is browser-only; check after mount to stay SSR-safe.
   useEffect(() => {
@@ -105,6 +195,7 @@ export function Configurator() {
   }
 
   async function handleDisconnect() {
+    haltMusic()
     await disconnect()
     setConnected(false)
     setDeviceName('')
@@ -112,6 +203,16 @@ export function Configurator() {
     setUsbOnly(false)
     setStatus({ kind: 'idle', message: '' })
   }
+
+  // If the keyboard disappears (cable pulled, dongle removed), stop the music
+  // loop immediately — there is nothing left to stream to.
+  useEffect(() => {
+    if (!connected) return
+    return onDisconnected(() => {
+      haltMusic()
+      setStatus({ kind: 'error', message: 'Keyboard disconnected — music mode stopped.' })
+    })
+  }, [connected])
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-10">
@@ -183,6 +284,17 @@ export function Configurator() {
             run={run}
             lighting={lighting}
             setLighting={setLighting}
+          />
+        )}
+        {tab === 'music' && (
+          <MusicPanel
+            connected={connected}
+            wireless={wireless}
+            usbOnly={usbOnly}
+            active={musicActive}
+            baseColor={lighting.color}
+            onStart={handleMusicStart}
+            onStop={handleMusicStop}
           />
         )}
         {tab === 'sleep' && (
@@ -509,6 +621,125 @@ function LightingPanel({
       >
         Apply lighting
       </button>
+    </div>
+  )
+}
+
+function MusicPanel({
+  connected,
+  wireless,
+  usbOnly,
+  active,
+  baseColor,
+  onStart,
+  onStop,
+}: {
+  connected: boolean
+  wireless: boolean
+  usbOnly: boolean
+  active: boolean
+  baseColor: string
+  onStart: (source: AudioSource, style: string) => void
+  onStop: () => void
+}) {
+  const [source, setSource] = useState<AudioSource>('mic')
+  const [hostStyle, setHostStyle] = useState<HostStyle>('level')
+  const [dongleStyle, setDongleStyle] = useState(1)
+
+  const disabled = !connected || usbOnly
+  const styles = wireless ? DONGLE_MUSIC_STYLES : HOST_MUSIC_STYLES
+  const style = wireless ? String(dongleStyle) : hostStyle
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-lg font-semibold text-slate-100">Music mode</h2>
+        <p className="mt-1 text-sm text-slate-400">
+          Reactive RGB that follows whatever you&apos;re playing. {wireless
+            ? 'Over the 2.4 GHz dongle the keyboard draws the spectrum bars itself.'
+            : 'Over USB the app turns the spectrum into per-key colours, like the vendor software.'}
+        </p>
+      </div>
+
+      {usbOnly && (
+        <p className="text-xs text-amber-300">
+          Music mode is not available on this wired interface yet — it needs
+          the legacy USB interface or the 2.4 GHz dongle.
+        </p>
+      )}
+
+      <div className="space-y-2">
+        <Field label="Listen to">
+          <select
+            value={source}
+            disabled={disabled || active}
+            onChange={(e) => setSource(e.target.value as AudioSource)}
+            className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+          >
+            <option value="mic">Microphone</option>
+            <option value="system">Tab / system audio</option>
+          </select>
+        </Field>
+
+        <Field label="Colour scheme">
+          <select
+            value={style}
+            disabled={disabled || active}
+            onChange={(e) =>
+              wireless
+                ? setDongleStyle(Number(e.target.value))
+                : setHostStyle(e.target.value as HostStyle)
+            }
+            className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+          >
+            {styles.map((s) => (
+              <option key={s.id} value={String(s.id)}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+
+        {!wireless && hostStyle === 'single' && (
+          <p className="flex items-center gap-2 text-xs text-slate-400">
+            Uses the colour from the Lighting tab:
+            <span
+              className="inline-block h-3 w-3 rounded-full border border-slate-600"
+              style={{ background: baseColor }}
+            />
+          </p>
+        )}
+      </div>
+
+      {active ? (
+        <button
+          type="button"
+          onClick={onStop}
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-red-500 px-4 py-3 font-medium text-white transition hover:bg-red-400"
+        >
+          <Square className="h-4 w-4" />
+          Stop music mode
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onStart(source, style)}
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+        >
+          <AudioLines className="h-4 w-4" />
+          Start music mode
+        </button>
+      )}
+
+      <p className="text-xs text-slate-500">
+        Experimental and opt-in. Frames are streamed to the keyboard&apos;s LED
+        RAM (20 per second, skipped while silent) and are not written to its
+        saved settings — stopping restores the lighting from the Lighting tab,
+        and unplugging the keyboard stops the stream. As with the vendor
+        software&apos;s own music mode, this path hasn&apos;t been verified on
+        every hardware revision.
+      </p>
     </div>
   )
 }

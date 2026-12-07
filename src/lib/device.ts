@@ -48,9 +48,11 @@ import {
   buildWirelessFrame,
   isWirelessReply,
   wirelessLightingPayload,
+  wirelessMusicSpectrumPayload,
   wirelessSleepPayload,
   wirelessTimePayload,
 } from './wireless-protocol'
+import { LIVE_CHUNKS, livePreamblePacket } from './music-protocol'
 
 /** Unnumbered HID reports — report ID is always 0. */
 const REPORT_ID = 0x00
@@ -89,6 +91,21 @@ export const getDevice = () => device
 export const isConnected = () => !!device?.opened
 /** True when connected through the 2.4 GHz dongle. */
 export const isWirelessTransport = () => transport === 'wireless'
+/** Which transport the current connection uses (`'legacy'` when not connected). */
+export const getTransport = (): Transport => transport
+
+/**
+ * Watch the connected device and call `cb` if it disappears (cable pulled,
+ * dongle removed). Returns an unsubscribe function; a no-op when nothing is
+ * connected.
+ */
+export function onDisconnected(cb: () => void): () => void {
+  const d = device
+  if (!d) return () => {}
+  const handler = () => cb()
+  d.addEventListener('disconnect', handler)
+  return () => d.removeEventListener('disconnect', handler)
+}
 
 /** Usage page of a HID node's first collection. */
 function usagePageOf(d: HIDDevice): number {
@@ -448,4 +465,70 @@ export async function setSleepTimer(timer: number): Promise<void> {
   await send(d, sleepDataPacket(timer))
   await send(d, savePacket())
   await handshake(d)
+}
+
+// --- Music mode (issue #3) ---
+
+/**
+ * Stream one live per-key colour frame (512 bytes, wired legacy interface).
+ *
+ * This is the vendor software's own music-mode / live-preview path:
+ * `04 20` (byte 8 = 8) → eight 64-byte data reports → `04 02` commit,
+ * paced 5 ms before the preamble, 2 ms between data reports and 5 ms after
+ * the commit (~23 fps max in the reference implementations).
+ *
+ * The frame is applied to the LED RAM and **not saved**: two independent
+ * reverse-engineering sources (gha-projects/ak820-mac, DarkTiengo/ak820ctl —
+ * the latter hardware-verified 2026-10-22) document that the keyboard falls
+ * back to the last *saved* effect once frames stop. Flash wear is therefore
+ * not expected, but callers should still cap the frame rate and stop cleanly
+ * (restore a normal effect) — nobody has verified post-power-off behaviour
+ * on every firmware revision.
+ *
+ * @param colors a 512-byte payload as built by `packLiveColors()`
+ */
+export async function sendLiveFrame(
+  colors: Uint8Array<ArrayBuffer>,
+): Promise<void> {
+  const d = requireDevice()
+  if (transport !== 'legacy') {
+    throw new Error(
+      'Live per-key colours only work over the wired USB interface (the dongle has a spectrum mode instead).',
+    )
+  }
+  await enqueueSend(async () => {
+    await d.sendFeatureReport(REPORT_ID, livePreamblePacket())
+    await wait(5)
+    for (let i = 0; i < LIVE_CHUNKS; i++) {
+      await d.sendFeatureReport(REPORT_ID, colors.subarray(i * 64, (i + 1) * 64))
+      await wait(2)
+    }
+    await d.sendFeatureReport(REPORT_ID, savePacket())
+    await wait(5)
+  })
+}
+
+/**
+ * Stream one firmware music-spectrum frame over the 2.4 GHz dongle: 21 bar
+ * heights (0–6 lit rows per column); the keyboard draws the bars itself
+ * (`WirelessCmd.MUSIC_SPECTRUM`). One 32-byte report per frame.
+ */
+export async function sendMusicSpectrum(
+  style: number,
+  heights: number[],
+): Promise<void> {
+  const d = requireDevice()
+  if (transport !== 'wireless') {
+    throw new Error(
+      'The firmware music spectrum only works over the 2.4 GHz dongle (wired units use live per-key colours instead).',
+    )
+  }
+  await sendWireless(
+    d,
+    buildWirelessFrame(
+      WirelessCmd.MUSIC_SPECTRUM,
+      wirelessMusicSpectrumPayload(style, heights),
+      { reportLength },
+    ),
+  )
 }

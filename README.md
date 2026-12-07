@@ -13,6 +13,12 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
   optional hourly auto-resync).
 - **RGB lighting** — pick from the 20 onboard effects and tune colour,
   brightness, speed, direction, and rainbow mode.
+- **Music mode** (experimental) — reactive RGB that follows your audio.
+  Over USB-C the app streams per-key colours (an equalizer across the
+  keyboard, like the vendor software); over the 2.4 GHz dongle it streams
+  the spectrum and the keyboard draws the bars itself. Opt-in, capped at
+  20 frames/s, nothing is written to the keyboard's saved settings, and
+  stopping restores your previous lighting.
 - **Auto-sleep** — set the display/lighting sleep timeout (Never / 1 / 5 / 30 min).
 
 ## Requirements
@@ -77,11 +83,20 @@ All control traffic is sent as 64-byte **unnumbered HID feature reports**
 
 - `src/lib/protocol.ts` — pure packet builders (no DOM).
 - `src/lib/device.ts` — WebHID connect + high-level `syncTime` / `setLightingMode`
-  / `setSleepTimer`.
+  / `setSleepTimer` (plus the music-mode senders `sendLiveFrame` /
+  `sendMusicSpectrum`).
+- `src/lib/music-protocol.ts` / `src/lib/music-engine.ts` — pure music-mode
+  pieces: vendor LED indices + live-frame packing, and FFT bands → per-key
+  colours / dongle bar heights.
+- `src/lib/music-stream.ts` — audio capture (`getUserMedia` /
+  `getDisplayMedia` + `AnalyserNode`) and the frame-paced music loop.
 - `src/components/Configurator.tsx` — the UI.
 
 ### Not implemented
 
+- **Music mode over the vendor `0xAA` interface** — music mode works over the
+  legacy USB interface and the 2.4 GHz dongle (see Features); the third
+  transport (`vendor-protocol.ts`) has no decoded music path yet.
 - **Custom LCD images** — the image-upload byte format isn't publicly decoded,
   and reverse-engineering it would require capturing the Windows software's USB
   traffic. The LCD clock still works via clock sync.
