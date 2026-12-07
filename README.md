@@ -16,9 +16,13 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
 - **Music mode** (experimental) — reactive RGB that follows your audio.
   Over USB-C the app streams per-key colours (an equalizer across the
   keyboard, like the vendor software); over the 2.4 GHz dongle it streams
-  the spectrum and the keyboard draws the bars itself. Opt-in, capped at
-  20 frames/s, nothing is written to the keyboard's saved settings, and
-  stopping restores your previous lighting.
+  the spectrum and the keyboard draws the bars itself. The analyzer uses a
+  mel-spaced filterbank, automatic gain control, a noise gate, fast-attack/
+  slow-decay smoothing and optional beat detection (see [Music mode](#music-mode)),
+  with mic / input-device / tab-system-audio sources, a sensitivity slider
+  and a beat-pulse toggle. Opt-in, capped at 20 frames/s, nothing is written
+  to the keyboard's saved settings, and stopping restores your previous
+  lighting.
 - **Auto-sleep** — set the display/lighting sleep timeout (Never / 1 / 5 / 30 min).
 
 ## Requirements
@@ -86,10 +90,13 @@ All control traffic is sent as 64-byte **unnumbered HID feature reports**
   / `setSleepTimer` (plus the music-mode senders `sendLiveFrame` /
   `sendMusicSpectrum`).
 - `src/lib/music-protocol.ts` / `src/lib/music-engine.ts` — pure music-mode
-  pieces: vendor LED indices + live-frame packing, and FFT bands → per-key
-  colours / dongle bar heights.
-- `src/lib/music-stream.ts` — audio capture (`getUserMedia` /
-  `getDisplayMedia` + `AnalyserNode`) and the frame-paced music loop.
+  pieces: vendor LED indices + live-frame packing, the mel filterbank and the
+  stateful analyzer (gate → AGC → tilt → smoothing → beat), and bands →
+  per-key colours / dongle bar heights.
+- `src/lib/music-stream.ts` — audio capture (mic, input devices via
+  `getUserMedia`, tab/screen audio via `getDisplayMedia`), the
+  `AnalyserNode` glue (float spectrum, smoothing off) and the frame-paced
+  music loop.
 - `src/components/Configurator.tsx` — the UI.
 
 ### Not implemented
@@ -104,6 +111,95 @@ All control traffic is sent as 64-byte **unnumbered HID feature reports**
 - **Bluetooth configuration** — the 2.4 GHz dongle covers lighting, clock sync
   and the sleep timer, but Bluetooth is not supported.
 
+## Music mode
+
+The first version's simple "mean of log-spaced bands vs a fixed threshold"
+approach saturated on loud music and stayed flat on quiet music. The current
+analyzer is ported, with credit, from proven open-source audio-reactive LED
+projects:
+
+- [scottlawsonbc/audio-reactive-led-strip](https://github.com/scottlawsonbc/audio-reactive-led-strip)
+  (MIT) — the **mel-spaced triangular filterbank** (`melbank.py`, 21 bands over
+  ~40 Hz–16 kHz), the **asymmetric `ExpFilter`** smoothing with separate
+  rise/decay alphas (`dsp.py`: fast attack, slower decay so trails linger), and
+  **gain normalization through a slowly decaying peak follower**
+  (`visualization.py`: `gain.update(y); y /= gain.value`).
+- The **WLED audio-reactive usermod**
+  ([atuline/WLED `audio_reactive.h`](https://github.com/atuline/WLED/blob/master/wled00/audio_reactive.h),
+  also shipped as the MoonModules WLED-MM audioreactive usermod, MIT) — the
+  **noise gate with a closing delay** ("squelch": silence only zeroes the
+  output after a hold time, so gaps between notes don't flash), **AGC built on
+  a peak follower** (WLED adds a PI controller and emergency zones on top; we
+  use the peak-follower core with an instant rise and a slow ~4.5 s decay),
+  **per-band pink/tilt compensation** (`fftResultPink[]` — we use the same
+  rising-with-frequency shape as a smooth √f curve, clamped to 6×) so high
+  bands aren't permanently empty, and **"poor man's" beat detection**: the
+  low-band level is compared against its recent average + deviation, must be
+  rising, and respects a refractory gap; a hit adds a decaying pulse that
+  boosts the bars. The full WLED pipeline also informed the ordering: gate
+  before gain, gain before display mapping.
+- [LedFx](https://github.com/LedFx/LedFx) — melbank + smoothing ideas,
+  consistent with the two above.
+
+The `AnalyserNode` runs at `fftSize 2048` with its own smoothing disabled;
+the app reads `getFloatFrequencyData()` and does all smoothing/gating/AGC in
+the pure, unit-tested engine (`src/lib/music-engine.ts`, `createMusicAnalyzer()`).
+A **Sensitivity** slider biases the post-AGC gain (quiet songs fill the range
+without saturating loud ones), and a **Beat pulse** toggle enables the kick
+detection/boost. The frame loop stays at 20 fps — below the vendor software's
+~23 fps over USB, on the documented safe side.
+
+### Audio sources
+
+- **Microphone** — `getUserMedia` with `echoCancellation`, `noiseSuppression`
+  and `autoGainControl` all off, so the analyzer sees raw audio.
+- **Input device** — pick any capture device by id (same raw-audio
+  constraints). On Linux with PipeWire or PulseAudio, every output sink also
+  exposes a **"Monitor of …"** capture source, and both Chromium and Firefox
+  list those monitors as normal input devices — picking a monitor captures
+  everything playing on that output, i.e. whole-system audio. (Check the
+  picker: if you see "Monitor of Built-in Audio Analog Stereo", that's your
+  system audio.)
+- **Tab / system audio** — `getDisplayMedia`; tick **"Also share tab audio"**
+  for a tab, or share an **entire screen** and tick **"Also share system
+  audio"** (Chrome offers system audio only for full-screen sharing, and not
+  on every OS).
+
+**Per-app audio on Linux (PipeWire / PulseAudio)** — route just one app (e.g.
+Spotify) into a private sink and pick its monitor as the input device:
+
+```sh
+pactl load-module module-null-sink sink_name=ajazz_music \
+    sink_properties=device.description=Ajazz-Music
+pactl load-module module-loopback source=ajazz_music.monitor \
+    sink=@DEFAULT_SINK@    # keeps Spotify audible for you
+pactl list sink-inputs | grep -i spotify   # find its stream INDEX
+pactl move-sink-input INDEX ajazz_music    # send only Spotify there
+```
+
+Then choose **Monitor of Ajazz-Music** in the app's input-device list. You can
+also move the app by dragging it in pavucontrol (Playback tab), or with
+qpwgraph / Helvum on PipeWire. (Both modules are PulseAudio standards that
+PipeWire implements in its pulse compatibility layer:
+[module docs](https://www.freedesktop.org/wiki/Software/PulseAudio/Documentation/User/Modules/).)
+
+**Per-app audio on Windows** — Chrome's screen share can capture system audio
+only for an entire screen, not per window/app. To follow a single app, send
+its output to a virtual cable (e.g. [VB-Cable](https://vb-audio.com/Cable/))
+or use Stereo Mix if your driver exposes it, then pick that recording device
+in the input-device list.
+
+**System audio on macOS** — browsers cannot capture system audio at all. The
+standard workaround is [BlackHole](https://existential.audio/)'s virtual
+driver (free): create a **Multi-Output Device** (speakers + BlackHole) so you
+still hear everything, set the system/app output to it, and pick BlackHole in
+the input-device list. The commercial Loopback app does the same with more
+deployment options.
+
+> Mic note: a noisy room can dominate the AGC (as with WLED's default
+> squelch). Prefer the input-device/tab sources for accuracy; use the
+> Sensitivity slider to tame a noisy microphone.
+
 ## Credits
 
 Protocol reverse-engineering builds on prior community work:
@@ -115,3 +211,8 @@ Protocol reverse-engineering builds on prior community work:
 - [TaxMachine/ajazz-keyboard-software-linux](https://github.com/TaxMachine/ajazz-keyboard-software-linux)
   and [fpb/ajazz-ak820-pro](https://github.com/fpb/ajazz-ak820-pro) — hardware
   and protocol notes.
+- Music-mode audio algorithms ported from
+  [scottlawsonbc/audio-reactive-led-strip](https://github.com/scottlawsonbc/audio-reactive-led-strip),
+  the [WLED audio-reactive usermod](https://github.com/atuline/WLED/blob/master/wled00/audio_reactive.h)
+  (WLED-MM / MoonModules), and [LedFx](https://github.com/LedFx/LedFx) — see
+  [Music mode](#music-mode).

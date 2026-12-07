@@ -5,21 +5,28 @@
  *
  * Audio sources:
  *  - microphone via `getUserMedia`
- *  - tab / window / system audio via `getDisplayMedia` (the video track is
- *    stopped immediately — only its audio is used)
+ *  - an explicit input device (by `deviceId`) via `getUserMedia` — on Linux
+ *    with PipeWire/PulseAudio the "Monitor of …" sources show up here too,
+ *    which gives whole-system audio (see the README for per-app recipes)
+ *  - tab / screen audio via `getDisplayMedia` (the video track is stopped
+ *    immediately — only its audio is used)
  *
- * The loop is capped at 20 frames/s (the vendor's own music mode runs at
- * ~23 fps over USB; staying below it keeps us on the documented safe side)
- * and skips frames whose band levels haven't changed, so silence costs no
- * traffic at all.
+ * The analyser runs with its own smoothing disabled (`smoothingTimeConstant
+ * = 0`) and is read with `getFloatFrequencyData`; all smoothing, gating, AGC
+ * and beat detection happen in the pure analyzer (`music-engine.ts`), which
+ * is unit-tested. The loop is capped at 20 frames/s (the vendor's own music
+ * mode runs at ~23 fps over USB; staying below it keeps us on the documented
+ * safe side) and skips frames whose band levels haven't changed, so silence
+ * costs no traffic at all.
  */
 
 import {
   bandsToHeights,
   bandsToKeyColors,
-  freqToBands,
+  createMusicAnalyzer,
   MUSIC_BANDS,
   type HostStyle,
+  type MusicAnalyzer,
   type MusicKey,
 } from './music-engine'
 import { type LedColor } from './music-protocol'
@@ -28,27 +35,68 @@ import type { Rgb } from './effects'
 /** One live frame every 50 ms → 20 fps cap. */
 export const MUSIC_FRAME_INTERVAL_MS = 50
 
-export type AudioSource = 'mic' | 'system'
+export type AudioSource = 'mic' | 'device' | 'system'
 export type MusicTransport = 'legacy' | 'wireless'
 
 export interface AudioCapture {
   analyser: AnalyserNode
+  /** Sample rate of the underlying AudioContext (Hz). */
+  sampleRate: number
   /** Stop all tracks and close the audio context. */
   close(): void
 }
 
+/** getUserMedia constraints with *all* browser processing off — the
+ * analyzer needs raw audio, and OS-level captures must not be mangled. */
+const RAW_AUDIO = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+} as const
+
+/**
+ * List microphone-line input devices. Chrome/Firefox only report labels once
+ * mic permission has been granted, so if the labels are masked we ask once
+ * with a throwaway capture and re-enumerate.
+ */
+export async function listAudioInputs(): Promise<MediaDeviceInfo[]> {
+  const read = () =>
+    navigator.mediaDevices
+      .enumerateDevices()
+      .then((all) => all.filter((d) => d.kind === 'audioinput'))
+  let inputs = await read()
+  if (inputs.some((d) => !d.label)) {
+    const probe = await navigator.mediaDevices.getUserMedia({ audio: true })
+    probe.getTracks().forEach((t) => t.stop())
+    inputs = await read()
+  }
+  return inputs
+}
+
 /**
  * Ask for an audio stream and hook it to an `AnalyserNode` (2048-point FFT,
- * mild smoothing). Rejects if the user denies the prompt or shares no audio.
+ * smoothing off — the engine does its own). For `source === 'device'` pass a
+ * `deviceId` from `listAudioInputs()`. Rejects if the user denies the prompt
+ * or shares no audio.
  */
-export async function startAudioCapture(source: AudioSource): Promise<AudioCapture> {
+export async function startAudioCapture(
+  source: AudioSource,
+  deviceId?: string,
+): Promise<AudioCapture> {
   let stream: MediaStream
-  if (source === 'mic') {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    })
+  if (source === 'mic' || source === 'device') {
+    const audio: MediaTrackConstraints = { ...RAW_AUDIO }
+    if (source === 'device' && deviceId) audio.deviceId = { exact: deviceId }
+    stream = await navigator.mediaDevices.getUserMedia({ audio })
   } else {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+    const constraints = {
+      video: true,
+      audio: true,
+      // Chrome hint: offer system audio when sharing an entire screen
+      // (Windows/ChromeOS only; ignored elsewhere).
+      systemAudio: 'include',
+    } as unknown as DisplayMediaStreamOptions
+    stream = await navigator.mediaDevices.getDisplayMedia(constraints)
     // Only the audio is wanted; drop the video track at once.
     stream.getVideoTracks().forEach((t) => t.stop())
     stream = new MediaStream(stream.getAudioTracks())
@@ -61,10 +109,11 @@ export async function startAudioCapture(source: AudioSource): Promise<AudioCaptu
   const ctx = new AudioContext()
   const analyser = ctx.createAnalyser()
   analyser.fftSize = 2048
-  analyser.smoothingTimeConstant = 0.7
+  analyser.smoothingTimeConstant = 0 // the engine smooths (fast attack / slow decay)
   ctx.createMediaStreamSource(stream).connect(analyser)
   return {
     analyser,
+    sampleRate: ctx.sampleRate,
     close() {
       stream.getTracks().forEach((t) => t.stop())
       void ctx.close()
@@ -72,11 +121,45 @@ export async function startAudioCapture(source: AudioSource): Promise<AudioCaptu
   }
 }
 
-/** Read the current spectrum as `MUSIC_BANDS` levels 0–255. */
-export function readBands(analyser: AnalyserNode): number[] {
-  const bins = new Uint8Array(analyser.frequencyBinCount)
-  analyser.getByteFrequencyData(bins)
-  return freqToBands(bins)
+/**
+ * Read the current spectrum into `out` as dB values
+ * (`getFloatFrequencyData`), ready for `MusicAnalyzer.process()`.
+ */
+export function readSpectrum(analyser: AnalyserNode, out: Float32Array<ArrayBuffer>): void {
+  analyser.getFloatFrequencyData(out)
+}
+
+/**
+ * Glue an analyser + analyzer together into the `getBands` closure the
+ * music loop consumes: reads the float spectrum and feeds it through the
+ * pure analyzer with the elapsed time since the previous frame.
+ */
+export function createSpectrumBands(
+  analyser: AnalyserNode,
+  analyzer: MusicAnalyzer,
+): () => number[] {
+  const spectrum = new Float32Array(analyser.frequencyBinCount)
+  let last = performance.now()
+  return () => {
+    readSpectrum(analyser, spectrum)
+    const now = performance.now()
+    const dt = Math.min(250, Math.max(1, now - last))
+    last = now
+    return analyzer.process(spectrum, dt).bands
+  }
+}
+
+/** Convenience wrapper: a fresh analyzer + `createSpectrumBands`. */
+export function makeBandsReader(
+  analyser: AnalyserNode,
+  overrides?: Parameters<typeof createMusicAnalyzer>[0],
+): { getBands: () => number[]; analyzer: MusicAnalyzer } {
+  const analyzer = createMusicAnalyzer({
+    sampleRate: analyser.context.sampleRate,
+    fftSize: analyser.fftSize,
+    ...overrides,
+  })
+  return { getBands: createSpectrumBands(analyser, analyzer), analyzer }
 }
 
 export interface MusicLoopOptions {
