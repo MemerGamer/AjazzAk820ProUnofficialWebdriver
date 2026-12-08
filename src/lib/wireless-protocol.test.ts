@@ -7,6 +7,7 @@ import {
   isWirelessReply,
   wirelessChecksum,
   wirelessLightingPayload,
+  wirelessMusicSpectrumPayload,
   wirelessSleepPayload,
   wirelessTimePayload,
 } from './wireless-protocol'
@@ -124,6 +125,36 @@ describe('wirelessSleepPayload', () => {
     expect(f[0]).toBe(0x07)
     expect(f[1]).toBe(16)
     expect(f[31]).toBe(wirelessChecksum(f))
+  })
+})
+
+describe('wirelessMusicSpectrumPayload', () => {
+  const heights = Array.from({ length: 21 }, (_, i) => i % 7) // 0…6, 21 values
+
+  it('lays out [style, 0, 0, …21 heights] in 24 bytes', () => {
+    const p = wirelessMusicSpectrumPayload(2, heights)
+    expect(p.length).toBe(24)
+    expect(p[0]).toBe(2)
+    expect(p[1]).toBe(0)
+    expect(p[2]).toBe(0)
+    expect([...p.slice(3)]).toEqual(heights)
+  })
+
+  it('clamps heights to the 0-6 row range and pads missing ones', () => {
+    const p = wirelessMusicSpectrumPayload(1, [9, -2, 6, 3])
+    expect(p[3]).toBe(6)
+    expect(p[4]).toBe(0)
+    expect(p[5]).toBe(6)
+    expect(p[6]).toBe(3)
+    for (let i = 7; i < 24; i++) expect(p[i]).toBe(0)
+  })
+
+  it('fits in a single dongle frame with a valid checksum', () => {
+    const f = buildWirelessFrame(WirelessCmd.MUSIC_SPECTRUM, wirelessMusicSpectrumPayload(1, heights))
+    expect(f[0]).toBe(0x0b)
+    expect(f[1]).toBe(24)
+    expect(f[2]).toBe(0)
+    expect(f[WIRELESS_CHECKSUM_INDEX]).toBe(wirelessChecksum(f))
   })
 })
 

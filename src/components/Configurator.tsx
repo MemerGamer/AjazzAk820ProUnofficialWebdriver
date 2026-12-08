@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AudioLines,
   Clock,
   Keyboard,
   Lightbulb,
@@ -7,12 +8,16 @@ import {
   Plug,
   PlugZap,
   RefreshCw,
+  Square,
 } from 'lucide-react'
 import {
   connect,
   disconnect,
   isWebHIDSupported,
   isWirelessTransport,
+  onDisconnected,
+  sendLiveFrame,
+  sendMusicSpectrum,
   setLightingMode,
   setSleepTimer,
   supportsClockAndSleep,
@@ -33,14 +38,44 @@ import {
   useSleepTimer,
   type LightingState,
 } from '../lib/use-lighting'
+import {
+  createSpectrumBands,
+  DONGLE_MUSIC_STYLES,
+  HOST_MUSIC_STYLES,
+  listAudioInputs,
+  MUSIC_FRAME_INTERVAL_MS,
+  startAudioCapture,
+  startMusicLoop,
+  type AudioCapture,
+  type AudioSource,
+} from '../lib/music-stream'
+import { buildMusicKeys, createMusicAnalyzer, type HostStyle } from '../lib/music-engine'
+import { getKeys } from '../lib/keyboard-layout'
+import { packLiveColors } from '../lib/music-protocol'
 import { KeyboardPreview } from './KeyboardPreview'
 
-type TabId = 'clock' | 'lighting' | 'sleep'
+// Key geometry for the wired per-key equalizer (pure, deterministic).
+const MUSIC_KEYS = buildMusicKeys(getKeys())
+
+type TabId = 'clock' | 'lighting' | 'music' | 'sleep'
 type Status = { kind: 'idle' | 'busy' | 'ok' | 'error'; message: string }
+
+/** Everything the Music tab needs to start a session. */
+type MusicStartOptions = {
+  source: AudioSource
+  /** Chosen input device id (source `device` only). */
+  deviceId?: string
+  style: string
+  /** AGC gain bias (the Sensitivity slider), 1 = neutral. */
+  sensitivity: number
+  /** Flash/boost on detected beats. */
+  beatPulse: boolean
+}
 
 const TABS: { id: TabId; label: string; icon: typeof Clock }[] = [
   { id: 'clock', label: 'Clock', icon: Clock },
   { id: 'lighting', label: 'Lighting', icon: Lightbulb },
+  { id: 'music', label: 'Music', icon: AudioLines },
   { id: 'sleep', label: 'Sleep', icon: Moon },
 ]
 
@@ -56,6 +91,81 @@ export function Configurator() {
 
   const { lighting, setLighting } = useLighting()
   const [sleep, setSleep] = useSleepTimer()
+
+  // --- Music mode state (opt-in; see MusicPanel) ---
+  const [musicActive, setMusicActive] = useState(false)
+  const audioRef = useRef<AudioCapture | null>(null)
+  const stopLoopRef = useRef<(() => void) | null>(null)
+
+  /** Stop the music loop and close the audio stream (no device I/O). */
+  function haltMusic() {
+    stopLoopRef.current?.()
+    stopLoopRef.current = null
+    audioRef.current?.close()
+    audioRef.current = null
+    setMusicActive(false)
+  }
+
+  async function handleMusicStart(opts: MusicStartOptions) {
+    setStatus({ kind: 'busy', message: 'Starting music mode — approve the audio prompt…' })
+    try {
+      const capture = await startAudioCapture(opts.source, opts.deviceId)
+      audioRef.current = capture
+      // The pure analyzer does gating, AGC, tilt compensation, asymmetric
+      // smoothing and beat detection (see music-engine.ts + README).
+      const analyzer = createMusicAnalyzer({
+        sampleRate: capture.sampleRate,
+        sensitivity: opts.sensitivity,
+        beatEnabled: opts.beatPulse,
+      })
+      stopLoopRef.current = startMusicLoop({
+        transport: wireless ? 'wireless' : 'legacy',
+        keys: MUSIC_KEYS,
+        hostStyle: opts.style as HostStyle,
+        baseColor: hexToRgb(lighting.color),
+        dongleStyle: Number(opts.style),
+        getBands: createSpectrumBands(capture.analyser, analyzer),
+        sendWired: async (colors) => {
+          await sendLiveFrame(packLiveColors(colors))
+        },
+        sendDongle: async (dongle, heights) => {
+          await sendMusicSpectrum(dongle, heights)
+        },
+      })
+      setMusicActive(true)
+      setStatus({
+        kind: 'ok',
+        message: `Music mode running (${MUSIC_FRAME_INTERVAL_MS} ms per frame). Click Stop to restore your lighting.`,
+      })
+    } catch (err) {
+      haltMusic()
+      setStatus({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  /** Send the given lighting state to the keyboard (used to undo music mode). */
+  function applyLighting(state: LightingState) {
+    const [r, g, b] = hexToRgb(state.color)
+    return setLightingMode({
+      mode: LightingModes[state.mode],
+      r,
+      g,
+      b,
+      rainbow: state.rainbow,
+      brightness: state.brightness,
+      speed: state.speed,
+      direction: Directions[state.direction],
+    })
+  }
+
+  async function handleMusicStop() {
+    haltMusic()
+    // Restore the lighting the UI currently shows (single settings write).
+    await run('Restoring lighting', () => applyLighting(lighting))
+  }
 
   // WebHID is browser-only; check after mount to stay SSR-safe.
   useEffect(() => {
@@ -105,6 +215,7 @@ export function Configurator() {
   }
 
   async function handleDisconnect() {
+    haltMusic()
     await disconnect()
     setConnected(false)
     setDeviceName('')
@@ -112,6 +223,16 @@ export function Configurator() {
     setUsbOnly(false)
     setStatus({ kind: 'idle', message: '' })
   }
+
+  // If the keyboard disappears (cable pulled, dongle removed), stop the music
+  // loop immediately — there is nothing left to stream to.
+  useEffect(() => {
+    if (!connected) return
+    return onDisconnected(() => {
+      haltMusic()
+      setStatus({ kind: 'error', message: 'Keyboard disconnected — music mode stopped.' })
+    })
+  }, [connected])
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-10">
@@ -183,6 +304,17 @@ export function Configurator() {
             run={run}
             lighting={lighting}
             setLighting={setLighting}
+          />
+        )}
+        {tab === 'music' && (
+          <MusicPanel
+            connected={connected}
+            wireless={wireless}
+            usbOnly={usbOnly}
+            active={musicActive}
+            baseColor={lighting.color}
+            onStart={handleMusicStart}
+            onStop={handleMusicStop}
           />
         )}
         {tab === 'sleep' && (
@@ -513,6 +645,246 @@ function LightingPanel({
   )
 }
 
+function MusicPanel({
+  connected,
+  wireless,
+  usbOnly,
+  active,
+  baseColor,
+  onStart,
+  onStop,
+}: {
+  connected: boolean
+  wireless: boolean
+  usbOnly: boolean
+  active: boolean
+  baseColor: string
+  onStart: (opts: MusicStartOptions) => void
+  onStop: () => void
+}) {
+  const [source, setSource] = useState<AudioSource>('mic')
+  const [hostStyle, setHostStyle] = useState<HostStyle>('level')
+  const [dongleStyle, setDongleStyle] = useState(1)
+  const [sensitivityPct, setSensitivityPct] = useState(100)
+  const [beatPulse, setBeatPulse] = useState(true)
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
+  const [deviceId, setDeviceId] = useState('')
+  const [deviceError, setDeviceError] = useState('')
+
+  // Input-device list: labels only exist after mic permission, which
+  // `listAudioInputs()` requests once if needed.
+  useEffect(() => {
+    if (source !== 'device') return
+    let alive = true
+    setDeviceError('')
+    listAudioInputs()
+      .then((d) => {
+        if (!alive) return
+        setDevices(d)
+        setDeviceId((cur) => (d.some((x) => x.deviceId === cur) ? cur : d[0]?.deviceId ?? ''))
+      })
+      .catch((err) => {
+        if (alive) setDeviceError(err instanceof Error ? err.message : String(err))
+      })
+    return () => {
+      alive = false
+    }
+  }, [source])
+
+  const disabled = !connected || usbOnly
+  const styles = wireless ? DONGLE_MUSIC_STYLES : HOST_MUSIC_STYLES
+  const style = wireless ? String(dongleStyle) : hostStyle
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-lg font-semibold text-slate-100">Music mode</h2>
+        <p className="mt-1 text-sm text-slate-400">
+          Reactive RGB that follows whatever you&apos;re playing. {wireless
+            ? 'Over the 2.4 GHz dongle the keyboard draws the spectrum bars itself.'
+            : 'Over USB the app turns the spectrum into per-key colours, like the vendor software.'}
+        </p>
+      </div>
+
+      {usbOnly && (
+        <p className="text-xs text-amber-300">
+          Music mode is not available on this wired interface yet — it needs
+          the legacy USB interface or the 2.4 GHz dongle.
+        </p>
+      )}
+
+      <div className="space-y-2">
+        <Field label="Listen to">
+          <select
+            value={source}
+            disabled={disabled || active}
+            onChange={(e) => setSource(e.target.value as AudioSource)}
+            className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+          >
+            <option value="mic">Microphone</option>
+            <option value="device">Input device (system audio / per-app)</option>
+            <option value="system">Tab / system audio (share a screen)</option>
+          </select>
+        </Field>
+
+        {source === 'device' && (
+          <Field label="Input device">
+            {devices.length > 0 ? (
+              <select
+                value={deviceId}
+                disabled={disabled || active}
+                onChange={(e) => setDeviceId(e.target.value)}
+                className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+              >
+                {devices.map((d) => (
+                  <option key={d.deviceId} value={d.deviceId}>
+                    {d.label || 'Input device'}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="text-xs text-slate-500">
+                {deviceError ||
+                  'Loading the device list — allow microphone access when asked (it is not used for listening).'}
+              </p>
+            )}
+          </Field>
+        )}
+
+        <Field label="Colour scheme">
+          <select
+            value={style}
+            disabled={disabled || active}
+            onChange={(e) =>
+              wireless
+                ? setDongleStyle(Number(e.target.value))
+                : setHostStyle(e.target.value as HostStyle)
+            }
+            className="w-full rounded-md border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+          >
+            {styles.map((s) => (
+              <option key={s.id} value={String(s.id)}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+
+        {!wireless && hostStyle === 'single' && (
+          <p className="flex items-center gap-2 text-xs text-slate-400">
+            Uses the colour from the Lighting tab:
+            <span
+              className="inline-block h-3 w-3 rounded-full border border-slate-600"
+              style={{ background: baseColor }}
+            />
+          </p>
+        )}
+
+        <Slider
+          label="Sensitivity"
+          value={sensitivityPct}
+          min={25}
+          max={400}
+          suffix="%"
+          onChange={setSensitivityPct}
+        />
+
+        <Field label="Beat pulse">
+          <label className="flex items-center gap-2 text-sm text-slate-300">
+            <input
+              type="checkbox"
+              checked={beatPulse}
+              disabled={disabled || active}
+              onChange={(e) => setBeatPulse(e.target.checked)}
+              className="h-4 w-4 accent-indigo-500"
+            />
+            Boost the bars on detected kicks (beat detection)
+          </label>
+        </Field>
+      </div>
+
+      {active ? (
+        <button
+          type="button"
+          onClick={onStop}
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-red-500 px-4 py-3 font-medium text-white transition hover:bg-red-400"
+        >
+          <Square className="h-4 w-4" />
+          Stop music mode
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={disabled || (source === 'device' && !deviceId)}
+          onClick={() =>
+            onStart({
+              source,
+              deviceId: deviceId || undefined,
+              style,
+              sensitivity: sensitivityPct / 100,
+              beatPulse,
+            })
+          }
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+        >
+          <AudioLines className="h-4 w-4" />
+          Start music mode
+        </button>
+      )}
+
+      <details className="rounded-md border border-slate-700 bg-slate-900/60 px-4 py-3 text-xs text-slate-400">
+        <summary className="cursor-pointer text-slate-300">
+          Sharing system audio or a single app (Linux / Windows / macOS)
+        </summary>
+        <div className="mt-2 space-y-2">
+          <p>
+            <b className="text-slate-300">Linux (PipeWire / PulseAudio):</b> the
+            input-device list above includes each output's{' '}
+            <i>Monitor of …</i> source — picking a monitor captures everything
+            that plays on that output (whole-system audio). To follow just one
+            app, route only it into a private sink and pick its monitor:
+          </p>
+          <pre className="overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300">
+            {`pactl load-module module-null-sink sink_name=ajazz_music \\
+    sink_properties=device.description=Ajazz-Music
+pactl load-module module-loopback source=ajazz_music.monitor   # keeps Spotify audible for you
+pactl list sink-inputs | grep -E 'Sink Input #|application.name'   # INDEX = the # above "Spotify"
+pactl move-sink-input INDEX ajazz_music    # send only Spotify there`}
+          </pre>
+          <p>
+            Then choose <i>Monitor of Ajazz-Music</i> above. You can move the
+            app by dragging instead: pavucontrol (Playback tab), qpwgraph or
+            Helvum on PipeWire.
+          </p>
+          <p>
+            <b className="text-slate-300">Windows:</b> pick{' '}
+            <i>Tab / system audio</i>, share an <b>entire screen</b> and tick{' '}
+            <i>Also share system audio</i> — Chrome only offers system audio
+            for full-screen sharing, not per window/app. For a single app,
+            send its output to a virtual cable (e.g. VB-Cable) and pick the
+            cable's recording device above.
+          </p>
+          <p>
+            <b className="text-slate-300">macOS:</b> browsers cannot capture
+            system audio. Install BlackHole (free) or the Loopback app, add a
+            Multi-Output Device so you still hear everything, set the output
+            to BlackHole and pick it above.
+          </p>
+        </div>
+      </details>
+
+      <p className="text-xs text-slate-500">
+        Experimental and opt-in. Frames are streamed to the keyboard&apos;s LED
+        RAM (20 per second, skipped while silent) and are not written to its
+        saved settings — stopping restores the lighting from the Lighting tab,
+        and unplugging the keyboard stops the stream. As with the vendor
+        software&apos;s own music mode, this path hasn&apos;t been verified on
+        every hardware revision.
+      </p>
+    </div>
+  )
+}
+
 function SleepPanel({
   disabled,
   usbOnly,
@@ -593,19 +965,23 @@ function Field({
 function Slider({
   label,
   value,
+  min = 0,
   max,
+  suffix = '',
   onChange,
 }: {
   label: string
   value: number
+  min?: number
   max: number
+  suffix?: string
   onChange: (n: number) => void
 }) {
   return (
-    <Field label={`${label}: ${value}`}>
+    <Field label={`${label}: ${value}${suffix}`}>
       <input
         type="range"
-        min={0}
+        min={min}
         max={max}
         value={value}
         onChange={(e) => onChange(Number(e.target.value))}
