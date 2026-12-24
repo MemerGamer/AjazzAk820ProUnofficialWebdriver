@@ -10,6 +10,7 @@ import {
   wiredKeyboard,
 } from '../test/fake-hid'
 import type { AudioCapture } from '../lib/music-stream'
+import { UDEV_FILE } from '../lib/help'
 
 declare const jsdom: { window: Window } // set by the jsdom test environment
 
@@ -170,7 +171,7 @@ describe('music mode over the cable', () => {
       throw new DOMException('Failed to write the feature report.')
     }
     await pass(3000)
-    screen.getByText(/music mode stopped: failed to write/i)
+    screen.getByText(/music mode stopped: the keyboard did not accept/i)
     expect(tries).toBe(10)
     expect(captures[0].closed).toBe(true)
   })
@@ -359,5 +360,126 @@ describe('sliders', () => {
     fireEvent.click(button(/apply lighting/i))
     await pass(2000)
     expect(parseWiredLog(kb.log)).toEqual([0x13]) // a double click is one write
+  })
+})
+
+describe('hourly clock sync', () => {
+  const HOUR = 60 * 60 * 1000
+  /** React renders after `pass`, so what the last tick started needs a moment. */
+  const wait = async (ms: number) => {
+    await pass(ms)
+    await pass(900)
+  }
+  const clockWrites = (d: FakeDevice) => parseWiredLog(d.log).filter((c) => c === 0x28).length
+  async function withAutoSync() {
+    const kb = wiredKeyboard()
+    const page = await openPage(kb)
+    await press(/^connect$/i)
+    await press(/^clock$/i)
+    fireEvent.click(screen.getByLabelText(/every hour/i))
+    await pass(1200)
+    expect(clockWrites(kb)).toBe(1)
+    return { kb, ...page }
+  }
+
+  it('goes on when another tab of the page is open', async () => {
+    const { kb } = await withAutoSync()
+    await press(/^lighting$/i)
+    await pass(HOUR - 10_000)
+    expect(clockWrites(kb)).toBe(1)
+    await wait(15_000)
+    expect(clockWrites(kb)).toBe(2)
+    await wait(HOUR)
+    expect(clockWrites(kb)).toBe(3)
+  })
+
+  it('catches up as soon as the computer wakes up', async () => {
+    const { kb } = await withAutoSync()
+    vi.setSystemTime(Date.now() + 8 * HOUR) // asleep: time passes, timers do not
+    fireEvent(document, new Event('visibilitychange'))
+    await pass(500)
+    expect(clockWrites(kb)).toBe(2)
+  })
+
+  it('waits while music mode runs, then catches up', async () => {
+    const { kb } = await withAutoSync()
+    await press(/^music$/i)
+    await press(/start music/i)
+    vi.setSystemTime(Date.now() + 2 * HOUR)
+    await wait(3000)
+    const announced = kb.log.filter((r) => r.data[0] === 0x04 && r.data[1] === 0x28)
+    expect(announced).toHaveLength(1)
+    await press(/stop music/i)
+    await wait(2000)
+    expect(clockWrites(kb)).toBe(2)
+  })
+
+  it('sets the clock again after a reconnect', async () => {
+    const { hid, kb } = await withAutoSync()
+    act(() => hid.unplug(kb))
+    await pass(1000)
+    const back = wiredKeyboard()
+    hid.picked = [back]
+    await press(/^connect$/i)
+    await wait(1000)
+    expect(clockWrites(back)).toBe(1)
+  })
+
+  it('tries once an hour, not once a second, when the keyboard refuses', async () => {
+    const { kb } = await withAutoSync()
+    let tries = 0
+    kb.onSend = () => {
+      tries++
+      throw new DOMException('Failed to write the feature report.')
+    }
+    await wait(HOUR)
+    for (let s = 0; s < 60; s++) await pass(1000)
+    expect(tries).toBe(1)
+  })
+})
+
+describe('first use', () => {
+  const browser = (userAgent: string) =>
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent)
+  afterEach(() => vi.restoreAllMocks())
+  const refused = () => {
+    const kb = wiredKeyboard()
+    kb.openError = new DOMException('Failed to open the device.', 'NotAllowedError')
+    return kb
+  }
+
+  it('shows the permission steps when Linux refuses the keyboard', async () => {
+    browser('Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0')
+    const kb = refused()
+    await openPage(kb)
+    await press(/^connect$/i)
+    screen.getByText(/on linux your user needs permission/i)
+    expect(document.querySelector('pre')?.textContent).toContain(UDEV_FILE)
+    kb.openError = null
+    await press(/^connect$/i)
+    expect(document.querySelector('pre')).toBeNull()
+  })
+
+  it('names the other program elsewhere', async () => {
+    browser('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0')
+    await openPage(refused())
+    await press(/^connect$/i)
+    screen.getByText(/close the official ajazz software/i)
+    expect(document.querySelector('pre')).toBeNull()
+  })
+
+  it('says what to do when nothing was chosen', async () => {
+    await openPage()
+    await press(/^connect$/i)
+    screen.getByText(/if the list is empty, use a usb-c data cable/i)
+  })
+
+  it('explains a browser that blocks the device list', async () => {
+    const { hid } = await openPage()
+    hid.requestDevice = async () => {
+      throw new DOMException('Access to the feature "hid" is disallowed by permissions policy.', 'SecurityError')
+    }
+    await press(/^connect$/i)
+    screen.getByText(/does not let this page use the keyboard/i)
   })
 })

@@ -10,7 +10,8 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
 ## Features
 
 - **Clock sync** — push your computer's date/time to the keyboard's LCD (with
-  optional hourly auto-resync).
+  optional hourly auto-resync, also after a time change or when the computer
+  wakes up; the page has to stay open).
 - **RGB lighting** — pick from the 20 onboard effects and tune colour,
   brightness, speed, direction, and rainbow mode.
 - **Music mode** (experimental) — reactive RGB that follows your audio.
@@ -41,20 +42,26 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
 ### Linux permissions (udev)
 
 If the connect dialog shows the keyboard but it fails to open, your user
-probably lacks permission for the raw HID node. Create a udev rule:
+probably lacks permission for the raw HID node. Create this udev rule (also in
+[`udev/`](udev/70-ajazz-ak820pro.rules)):
 
 ```
-# /etc/udev/rules.d/99-ajazz-ak820pro.rules
+# /etc/udev/rules.d/70-ajazz-ak820pro.rules
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8009", MODE="0660", GROUP="input", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="800a", MODE="0660", GROUP="input", TAG+="uaccess"
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fdfd", MODE="0660", GROUP="input", TAG+="uaccess"
 ```
 
-Then reload and replug:
+Then reload, unplug the keyboard and plug it back in:
 
 ```sh
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+
+The file name has to start with a number below 73, because systemd's
+`73-seat-late.rules` gives access to the devices tagged before it. An earlier
+version of this page said `99-…`, which is too late for that. If you have that
+file, delete it.
 
 ## Development
 

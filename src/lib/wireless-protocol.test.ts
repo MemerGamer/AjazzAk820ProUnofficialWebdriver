@@ -98,10 +98,10 @@ describe('wirelessTimePayload', () => {
     ])
   })
 
-  it('encodes Sunday as 7 and Monday as 1', () => {
-    // 2026-11-01 is a Sunday, 2026-11-02 a Monday.
-    expect(wirelessTimePayload(new Date(2026, 10, 1))[10]).toBe(7)
-    expect(wirelessTimePayload(new Date(2026, 10, 2))[10]).toBe(1)
+  it('counts weekdays from Sunday = 0 to Saturday = 6', () => {
+    // 2026-11-01 is a Sunday.
+    const week = [1, 2, 3, 4, 5, 6, 7].map((day) => wirelessTimePayload(new Date(2026, 10, day))[10])
+    expect(week).toEqual([0, 1, 2, 3, 4, 5, 6])
   })
 })
 
