@@ -114,10 +114,10 @@ describe('wirelessSleepPayload', () => {
     ])
   })
 
-  it('maps No Sleep to 0 and clamps out-of-range values', () => {
+  it('maps No Sleep to 0 and refuses out-of-range values', () => {
     expect(wirelessSleepPayload(0)[6]).toBe(0)
-    expect(wirelessSleepPayload(9)[6]).toBe(3)
-    expect(wirelessSleepPayload(-1)[6]).toBe(0)
+    expect(() => wirelessSleepPayload(9)).toThrow(RangeError)
+    expect(() => wirelessSleepPayload(-1)).toThrow(RangeError)
   })
 
   it('builds a 32-byte frame with a valid checksum', () => {

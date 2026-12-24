@@ -42,6 +42,11 @@ export interface AudioCapture {
   analyser: AnalyserNode
   /** Sample rate of the underlying AudioContext (Hz). */
   sampleRate: number
+  /**
+   * Call `cb` once if the sound source goes away by itself ("Stop sharing",
+   * microphone unplugged). Not called after `close()`.
+   */
+  onEnded(cb: () => void): void
   /** Stop all tracks and close the audio context. */
   close(): void
 }
@@ -111,10 +116,20 @@ export async function startAudioCapture(
   analyser.fftSize = 2048
   analyser.smoothingTimeConstant = 0 // the engine smooths (fast attack / slow decay)
   ctx.createMediaStreamSource(stream).connect(analyser)
+  let closed = false
   return {
     analyser,
     sampleRate: ctx.sampleRate,
+    onEnded(cb) {
+      const [track] = stream.getAudioTracks()
+      const ended = () => {
+        if (!closed) cb()
+      }
+      if (track?.readyState === 'ended') ended()
+      else track?.addEventListener('ended', ended, { once: true })
+    },
     close() {
+      closed = true
       stream.getTracks().forEach((t) => t.stop())
       void ctx.close()
     },
@@ -162,6 +177,9 @@ export function makeBandsReader(
   return { getBands: createSpectrumBands(analyser, analyzer), analyzer }
 }
 
+/** After this many failed frames in a row (about half a second) give up. */
+export const MAX_FAILED_FRAMES = 10
+
 export interface MusicLoopOptions {
   transport: MusicTransport
   /** Prebuilt key geometry (`buildMusicKeys()`), wired path only. */
@@ -175,6 +193,8 @@ export interface MusicLoopOptions {
   getBands: () => number[]
   sendWired: (colors: LedColor[]) => Promise<void>
   sendDongle: (style: number, heights: number[]) => Promise<void>
+  /** Called once when frames keep failing; the loop has stopped by then. */
+  onFailed: (error: unknown) => void
 }
 
 /**
@@ -186,6 +206,7 @@ export function startMusicLoop(o: MusicLoopOptions): () => void {
   let stopped = false
   let lastSignature = ''
   let inFlight = false
+  let failures = 0
 
   const tick = async () => {
     if (stopped || inFlight) return
@@ -200,22 +221,27 @@ export function startMusicLoop(o: MusicLoopOptions): () => void {
         await o.sendDongle(o.dongleStyle, bandsToHeights(bands))
       }
       lastSignature = signature
+      failures = 0
     } finally {
       inFlight = false
     }
   }
 
   const timer = setInterval(() => {
-    void tick().catch(() => {
-      // Send errors surface when the device disappears; the UI stops the loop
-      // via its disconnect handler, so transient failures are swallowed here.
+    void tick().catch((err: unknown) => {
+      // One refused frame is not a problem: the next one replaces it.
+      failures++
+      if (stopped || failures < MAX_FAILED_FRAMES) return
+      stop()
+      o.onFailed(err)
     })
   }, MUSIC_FRAME_INTERVAL_MS)
 
-  return () => {
+  function stop() {
     stopped = true
     clearInterval(timer)
   }
+  return stop
 }
 
 /** Wired host-side styles, as offered in the UI. */

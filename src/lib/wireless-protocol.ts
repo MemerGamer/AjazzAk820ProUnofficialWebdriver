@@ -26,6 +26,8 @@
  * `config.xml` maps the dongle to `VID_0C45&PID_FDFD&MI_03`.
  */
 
+import { assertClockDate, assertLighting, assertSleepTimer } from './protocol'
+
 /** Output/input report size of the dongle's control interface. */
 export const WIRELESS_REPORT_LENGTH = 32
 /** Commands are 3 header bytes + payload + 1 trailing checksum. */
@@ -105,16 +107,11 @@ export interface WirelessLightingOptions {
  * `01 ff 00 00 00 00 00 00 01 05 03 00 00 00 aa 55`.
  * Note byte 4 is 0x00 here, unlike the wired `0xAA` protocol's 0xFF.
  */
-export function wirelessLightingPayload({
-  mode,
-  r,
-  g,
-  b,
-  rainbow,
-  brightness,
-  speed,
-  direction,
-}: WirelessLightingOptions): Uint8Array<ArrayBuffer> {
+export function wirelessLightingPayload(
+  opts: WirelessLightingOptions,
+): Uint8Array<ArrayBuffer> {
+  assertLighting(opts)
+  const { mode, r, g, b, rainbow, brightness, speed, direction } = opts
   const p = new Uint8Array(16)
   p[0] = mode & 0xff
   p[1] = r & 0xff
@@ -148,6 +145,9 @@ export function wirelessMusicSpectrumPayload(
   style: number,
   heights: number[],
 ): Uint8Array<ArrayBuffer> {
+  if (!Number.isInteger(style) || style < 1 || style > 0x0b) {
+    throw new RangeError('Unknown music colour scheme, so nothing was sent.')
+  }
   const p = new Uint8Array(24)
   p[0] = style & 0xff
   for (let i = 0; i < 21; i++) {
@@ -168,6 +168,7 @@ export function wirelessMusicSpectrumPayload(
 export function wirelessTimePayload(
   date: Date = new Date(),
 ): Uint8Array<ArrayBuffer> {
+  assertClockDate(date)
   const p = new Uint8Array(16)
   p[0] = 0
   p[1] = 0x01
@@ -194,10 +195,11 @@ export function wirelessTimePayload(
  * 30 min `{… 03 00 00 02 …}`.
  */
 export function wirelessSleepPayload(timer: number): Uint8Array<ArrayBuffer> {
+  assertSleepTimer(timer)
   const p = new Uint8Array(16)
   p[0] = 0
   p[1] = 0x01
-  p[6] = Math.max(0, Math.min(3, Math.round(timer))) & 0xff
+  p[6] = timer
   p[8] = 0x02
   p[14] = 0xaa
   p[15] = 0x55

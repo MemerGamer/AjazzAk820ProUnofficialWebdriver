@@ -20,10 +20,13 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
   mel-spaced filterbank, automatic gain control, a noise gate, fast-attack/
   slow-decay smoothing and optional beat detection (see [Music mode](#music-mode)),
   with mic / input-device / tab-system-audio sources, a sensitivity slider
-  and a beat-pulse toggle. Opt-in, capped at 20 frames/s, nothing is written
-  to the keyboard's saved settings, and stopping restores your previous
-  lighting.
+  and a beat-pulse toggle. Opt-in, capped at 20 frames/s, and the frames are not
+  written to the keyboard's saved settings. When you stop, a wired keyboard
+  returns to its saved lighting by itself; over the dongle the app sends back
+  the lighting it applied last.
 - **Auto-sleep** — set the display/lighting sleep timeout (Never / 1 / 5 / 30 min).
+  The keyboard takes several settings in one message, so this also puts the key
+  response time, the Fn key mode and the Win key lock back to factory values.
 
 ## Requirements
 
@@ -66,6 +69,10 @@ npm run dev        # http://localhost:3000
 Open the dev URL in Chrome/Chromium, plug the keyboard in via USB-C, click
 **Connect**, and approve the device prompt.
 
+```sh
+npm test           # uses a fake keyboard (src/test/fake-hid.ts), never a real one
+```
+
 ## Build & deploy (Netlify)
 
 ```sh
@@ -80,13 +87,17 @@ GitHub and connect the repo on Netlify; it reads `.node-version` for Node 26.
 All control traffic is sent as 64-byte **unnumbered HID feature reports**
 (report ID `0x00`) to the keyboard's vendor control collection
 (`usagePage 0xFF13`, interface 3). Each setting is applied as a short sequence:
-`reset → configure → (read-back) → data → save → (read-back)`. Over the
+`reset → configure → (read-back) → data → save → (read-back)`. A sequence is
+never interrupted by another one, only one tab can hold the keyboard at a time,
+and nothing is sent until you click a button (over the dongle the app also
+checks that the keyboard answers when you connect, and then sends the time once
+per second). Over the
 2.4 GHz dongle the app instead sends 32-byte output reports on usage page
 `0xFF60` (`src/lib/wireless-protocol.ts`), and some wired units speak a
 64-byte `0xAA` output-report protocol (`src/lib/vendor-protocol.ts`).
 
 - `src/lib/protocol.ts` — pure packet builders (no DOM).
-- `src/lib/device.ts` — WebHID connect + high-level `syncTime` / `setLightingMode`
+- `src/lib/device.ts` — WebHID connect, the report queue + high-level `syncTime` / `setLightingMode`
   / `setSleepTimer` (plus the music-mode senders `sendLiveFrame` /
   `sendMusicSpectrum`).
 - `src/lib/music-protocol.ts` / `src/lib/music-engine.ts` — pure music-mode

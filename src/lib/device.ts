@@ -12,14 +12,23 @@
  *  - **vendor** — the official AJAZZ `0xAA` output-report protocol
  *    (`vendor-protocol.ts`), for wired units that only expose 0xFF68.
  *
+ * Two rules keep the keyboard safe:
+ *
+ *  - Everything that belongs together goes out as **one sequence** through a
+ *    single queue. The keyboard reads the reports after a command as that
+ *    command's data, so a music frame landing in the middle of a lighting
+ *    change would be stored as lighting.
+ *  - Only one tab holds the keyboard at a time, for the same reason.
+ *
  * Everything here touches `navigator.hid`, so it must only run in the browser
  * (inside event handlers / effects) — never during SSR. WebHID requires a
  * Chromium-based browser and a secure context (HTTPS or http://localhost).
  */
 
 import {
-  CONTROL_USAGE,
   CONTROL_USAGE_PAGE,
+  assertClockDate,
+  PACKET_LENGTH,
   configureLightingPacket,
   configureSleepPacket,
   configureTimePacket,
@@ -32,7 +41,6 @@ import {
 } from './protocol'
 import {
   DEFAULT_REPORT_LENGTH,
-  LEGACY_USAGE_PAGE,
   MAGIC_IN,
   PRODUCT_ID_DONGLE,
   PRODUCT_IDS,
@@ -52,7 +60,11 @@ import {
   wirelessSleepPayload,
   wirelessTimePayload,
 } from './wireless-protocol'
-import { LIVE_CHUNKS, livePreamblePacket } from './music-protocol'
+import {
+  LIVE_CHUNKS,
+  LIVE_DATA_LENGTH,
+  livePreamblePacket,
+} from './music-protocol'
 
 /** Unnumbered HID reports — report ID is always 0. */
 const REPORT_ID = 0x00
@@ -60,10 +72,28 @@ const REPORT_ID = 0x00
 const USB_PROCESSING_MS = 40
 /** How long to wait for a vendor-protocol ack before moving on. */
 const VENDOR_ACK_TIMEOUT_MS = 500
+/** How long the dongle gets to echo a command. */
+const WIRELESS_ACK_TIMEOUT_MS = 500
 /** How long the dongle gets to answer the interface probe. */
 const WIRELESS_PROBE_TIMEOUT_MS = 600
+/**
+ * Give up on a single report after this long. Linux itself gives up on a USB
+ * control transfer after 5 s; this only fires when the browser never answers.
+ */
+const REPORT_TIMEOUT_MS = 8000
+/** Name of the browser-wide lock that keeps a second tab away. */
+export const TAB_LOCK_NAME = 'ak820-keyboard'
 
 export type Transport = 'legacy' | 'wireless' | 'vendor'
+
+/**
+ * What the keyboard said about a command. `unconfirmed` means it was sent but
+ * the keyboard gave no answer, or answered that it refused.
+ */
+export type SendResult = 'confirmed' | 'unconfirmed'
+
+/** Why a connection ended without the user asking for it. */
+export type LostReason = 'unplugged' | 'silent'
 
 let device: HIDDevice | null = null
 let transport: Transport = 'legacy'
@@ -71,59 +101,164 @@ let reportLength = DEFAULT_REPORT_LENGTH
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-/**
- * Serialize outgoing reports across all transports: the 1 Hz wireless clock
- * sync must not interleave with a user action's command sequence (e.g. the
- * legacy reset → configure → data → save run) on the same interface. A failed
- * job rejects its caller but does not stall the queue.
- */
+const bytesOf = (view: DataView) =>
+  new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+
+/** One job at a time. A failed job rejects its caller but does not stall the queue. */
 let sendChain: Promise<unknown> = Promise.resolve()
-function enqueueSend<T>(job: () => Promise<T>): Promise<T> {
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
   const result = sendChain.then(job, job)
   sendChain = result.catch(() => {})
   return result
 }
 
+/**
+ * Run a complete report sequence on `d` with nothing in between. A sequence
+ * that waited in the queue is dropped if the connection ended meanwhile.
+ */
+function runSequence<T>(d: HIDDevice, job: () => Promise<T>): Promise<T> {
+  return enqueue(async () => {
+    assertCurrent(d)
+    const result = await job()
+    // Unplugged during the last wait: don't report success.
+    assertCurrent(d)
+    return result
+  })
+}
+
 export const isWebHIDSupported = () =>
   typeof navigator !== 'undefined' && 'hid' in navigator
 
-export const getDevice = () => device
 export const isConnected = () => !!device?.opened
 /** True when connected through the 2.4 GHz dongle. */
 export const isWirelessTransport = () => transport === 'wireless'
-/** Which transport the current connection uses (`'legacy'` when not connected). */
-export const getTransport = (): Transport => transport
+
+// --- One tab at a time ---
+
+let releaseTabLock: (() => void) | null = null
+/** Settles when the lock this tab held last is really free again. */
+let tabLockFree: Promise<unknown> = Promise.resolve()
+
+/** Take the browser-wide lock; false when another tab has the keyboard. */
+async function takeTabLock(): Promise<boolean> {
+  // Every browser with WebHID has Web Locks too; without it there is no guard.
+  if (releaseTabLock || !navigator.locks) return true
+  await tabLockFree
+  return new Promise<boolean>((resolve, reject) => {
+    tabLockFree = navigator.locks
+      .request(TAB_LOCK_NAME, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          resolve(false)
+          return
+        }
+        // Held until released, or until the browser closes the page.
+        return new Promise<void>((release) => {
+          releaseTabLock = release
+          resolve(true)
+        })
+      })
+      .catch(reject)
+  })
+}
+
+function dropTabLock() {
+  releaseTabLock?.()
+  releaseTabLock = null
+}
+
+/** True when another tab of this site is connected to the keyboard. */
+export async function isUsedByAnotherTab(): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.locks) return false
+  if (releaseTabLock) return false
+  const { held } = await navigator.locks.query()
+  return !!held?.some((lock) => lock.name === TAB_LOCK_NAME)
+}
+
+// --- Losing the connection ---
+
+const lostListeners = new Set<(reason: LostReason) => void>()
 
 /**
- * Watch the connected device and call `cb` if it disappears (cable pulled,
- * dongle removed). Returns an unsubscribe function; a no-op when nothing is
- * connected.
+ * Call `cb` when the connection ends by itself (cable pulled, dongle removed,
+ * keyboard stopped answering). Returns an unsubscribe function.
  */
-export function onDisconnected(cb: () => void): () => void {
+export function onConnectionLost(cb: (reason: LostReason) => void): () => void {
+  lostListeners.add(cb)
+  return () => {
+    lostListeners.delete(cb)
+  }
+}
+
+function forgetDevice() {
+  navigator.hid?.removeEventListener('disconnect', onHidDisconnect)
+  device = null
+  transport = 'legacy'
+  reportLength = DEFAULT_REPORT_LENGTH
+  dropTabLock()
+}
+
+function loseConnection(reason: LostReason) {
   const d = device
-  if (!d) return () => {}
-  const handler = () => cb()
-  d.addEventListener('disconnect', handler)
-  return () => d.removeEventListener('disconnect', handler)
+  if (!d) return
+  forgetDevice()
+  if (d.opened) d.close().catch(() => {})
+  for (const cb of [...lostListeners]) cb(reason)
 }
 
-/** Usage page of a HID node's first collection. */
-function usagePageOf(d: HIDDevice): number {
-  return d.collections?.[0]?.usagePage ?? 0
+// WebHID reports removals on `navigator.hid`; a HIDDevice has no such event.
+function onHidDisconnect(ev: HIDConnectionEvent) {
+  if (device && (ev.device === device || !device.opened)) {
+    loseConnection('unplugged')
+  }
+}
+
+function assertCurrent(d: HIDDevice) {
+  if (device !== d || !d.opened) {
+    throw new Error('The connection to the keyboard ended. Click "Connect" to start again.')
+  }
+}
+
+/** Wait for one report, but not forever. */
+async function withTimeout<T>(op: Promise<T>, onTimeout: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), REPORT_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([op, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
- * Largest output-report payload size (bytes) advertised by the descriptor,
- * or 0 when the interface has no output reports (input-only nodes fail the
- * `>= 8` vendor-fallback check below). `sendReport` requires exactly as many
- * bytes as the chosen interface advertises; where a frame is built without a
- * known report size, the protocol defaults apply (`DEFAULT_REPORT_LENGTH` /
- * `WIRELESS_REPORT_LENGTH`). Exported for unit tests.
+ * Every report to the connected keyboard goes through here. It checks the
+ * connection first, so a sequence stops at the point where the cable was
+ * pulled, and it ends the connection when the keyboard never answers, because
+ * nobody knows then how much of the sequence arrived.
  */
-export function outputReportLength(d: HIDDevice): number {
+async function transfer<T>(d: HIDDevice, op: () => Promise<T>): Promise<T> {
+  assertCurrent(d)
+  return withTimeout(op(), () => {
+    loseConnection('silent')
+    return new Error(
+      'The keyboard stopped answering, so the connection was closed. Unplug it, plug it back in and click "Connect".',
+    )
+  })
+}
+
+// --- Choosing the interface ---
+
+const hasUsagePage = (d: HIDDevice, page: number) =>
+  (d.collections ?? []).some((c) => c.usagePage === page)
+
+function largestReport(
+  d: HIDDevice,
+  kind: 'outputReports' | 'featureReports',
+): number {
   let max = 0
   for (const c of d.collections ?? []) {
-    for (const r of c.outputReports ?? []) {
+    for (const r of c[kind] ?? []) {
       for (const item of r.items ?? []) {
         const bytes = Math.ceil(
           ((item.reportCount ?? 0) * (item.reportSize ?? 0)) / 8,
@@ -135,91 +270,169 @@ export function outputReportLength(d: HIDDevice): number {
   return max
 }
 
-/** True for any granted interface of the 2.4 GHz dongle. Exported for tests. */
+/**
+ * Largest output-report payload size (bytes) advertised by the descriptor,
+ * or 0 when the interface has no output reports.
+ */
+export const outputReportLength = (d: HIDDevice) =>
+  largestReport(d, 'outputReports')
+
+/** True for any granted interface of the 2.4 GHz dongle. */
 export function isDongleNode(d: HIDDevice): boolean {
   return d.vendorId === VENDOR_ID && d.productId === PRODUCT_ID_DONGLE
 }
 
-/** Probe the dongle's control interface with GET_DEVICE_INFO. */
-function probeWireless(d: HIDDevice): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false
-    const finish = (ok: boolean) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      d.removeEventListener('inputreport', onReport)
-      resolve(ok)
-    }
-    function onReport(ev: HIDInputReportEvent) {
-      const data = new Uint8Array(
-        ev.data.buffer,
-        ev.data.byteOffset,
-        ev.data.byteLength,
-      )
-      if (isWirelessReply(data, WirelessCmd.GET_DEVICE_INFO)) finish(true)
-    }
-    const timer = setTimeout(() => finish(false), WIRELESS_PROBE_TIMEOUT_MS)
-    d.addEventListener('inputreport', onReport)
-    d.sendReport(
-      REPORT_ID,
-      buildWirelessFrame(WirelessCmd.GET_DEVICE_INFO),
-    ).catch(() => finish(false))
-  })
+const isWiredNode = (d: HIDDevice) =>
+  d.vendorId === VENDOR_ID &&
+  d.productId !== PRODUCT_ID_DONGLE &&
+  (PRODUCT_IDS as readonly number[]).includes(d.productId)
+
+/**
+ * The dongle's control channel: usage page 0xFF60 with 32-byte reports. Its
+ * 64-byte neighbour is not a control channel, so it gets nothing.
+ */
+export const isDongleControl = (d: HIDDevice) =>
+  isDongleNode(d) &&
+  hasUsagePage(d, 0xff60) &&
+  outputReportLength(d) === WIRELESS_REPORT_LENGTH
+
+/** The wired control channel for 64-byte `0x04` feature reports. */
+export function isLegacyControl(d: HIDDevice): boolean {
+  if (!isWiredNode(d) || !hasUsagePage(d, CONTROL_USAGE_PAGE)) return false
+  const length = largestReport(d, 'featureReports')
+  return length === 0 || length === PACKET_LENGTH
 }
 
 /**
- * Pick and verify the dongle's control interface. The browser may expose both
- * 0xFF60 nodes (32- and 64-byte) or grant only the 64-byte one, so try every
- * granted interface of the dongle and keep the one that answers
- * GET_DEVICE_INFO. `includeGranted` adds previously granted dongle interfaces
- * (only when the user actually picked the dongle, so a wired selection never
- * silently connects to a plugged-in dongle instead).
+ * The wired `0xAA` control channel. The size matters: on keyboards with the
+ * 0xFF13 interface the same usage page 0xFF68 takes 4096-byte blocks of screen
+ * image data (wsclx/ak820pro-modder `docs/PROTOCOL.md`), and 32 bytes on 0xFF60
+ * is what keyboards with QMK firmware use. Neither may receive these frames.
  */
-async function pickWireless(
-  devices: HIDDevice[],
-  includeGranted: boolean,
-): Promise<HIDDevice | null> {
-  let pool = devices.filter(isDongleNode)
-  if (includeGranted) {
-    try {
-      const granted = await navigator.hid.getDevices()
-      pool = [...new Set([...pool, ...granted.filter(isDongleNode)])]
-    } catch {
-      // getDevices() can fail without an active permission grant; `devices` will do.
-    }
-  }
+export const isVendorControl = (d: HIDDevice) =>
+  isWiredNode(d) &&
+  VENDOR_USAGE_PAGES.some((page) => hasUsagePage(d, page)) &&
+  outputReportLength(d) === DEFAULT_REPORT_LENGTH
 
-  const rank = (d: HIDDevice) =>
-    outputReportLength(d) === WIRELESS_REPORT_LENGTH ? 0 : 1
+/**
+ * The USB numbers are the chip maker's and other keyboards share them, for
+ * example the Leobod K81 Pro and the James Donkey RS2. Known AK820 Pro units
+ * call themselves "AK820".
+ */
+export const looksLikeAk820 = (d: HIDDevice) =>
+  /ak820/i.test(d.productName ?? '')
 
-  for (const node of [...pool].sort((a, b) => rank(a) - rank(b))) {
-    try {
-      if (!node.opened) await node.open()
-      if (await probeWireless(node)) return node
-      await node.close()
-    } catch {
-      // Try the next interface.
-    }
+async function openNode(d: HIDDevice): Promise<void> {
+  if (d.opened) return
+  await withTimeout(
+    d.open(),
+    () => new Error('The device did not open. Unplug it, plug it back in and try again.'),
+  )
+}
+
+/** Probe the dongle's control interface with GET_DEVICE_INFO. */
+function probeWireless(d: HIDDevice): Promise<boolean> {
+  const frame = buildWirelessFrame(WirelessCmd.GET_DEVICE_INFO)
+  return sendAndAwait(
+    d,
+    () => withTimeout(d.sendReport(REPORT_ID, frame), () => new Error('timeout')),
+    (data) => isWirelessReply(data, WirelessCmd.GET_DEVICE_INFO),
+    WIRELESS_PROBE_TIMEOUT_MS,
+  ).catch(() => false)
+}
+
+/** Run `sendReport`; resolves true if a matching answer arrives in time. */
+async function sendAndAwait(
+  d: HIDDevice,
+  sendReport: () => Promise<void>,
+  isAnswer: (data: Uint8Array) => boolean,
+  timeoutMs: number,
+): Promise<boolean> {
+  let answered: (ok: boolean) => void = () => {}
+  const answer = new Promise<boolean>((resolve) => {
+    answered = resolve
+  })
+  const onReport = (ev: HIDInputReportEvent) => {
+    if (isAnswer(bytesOf(ev.data))) answered(true)
   }
+  d.addEventListener('inputreport', onReport)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await sendReport()
+    timer = setTimeout(() => answered(false), timeoutMs)
+    return await answer
+  } finally {
+    clearTimeout(timer)
+    d.removeEventListener('inputreport', onReport)
+  }
+}
+
+/**
+ * Open the dongle's control interface and check that the keyboard answers.
+ * Interfaces granted earlier are tried too, because the browser may hand out
+ * only one of the dongle's interfaces per dialog.
+ */
+async function openDongle(devices: HIDDevice[]): Promise<HIDDevice | null> {
+  let pool = devices
+  try {
+    pool = [...new Set([...devices, ...(await navigator.hid.getDevices())])]
+  } catch {
+    // The interfaces from the dialog will do.
+  }
+  const controls = pool.filter(isDongleControl)
+  if (controls.length === 0) {
+    throw new Error(
+      'That entry is not the control interface of the 2.4 GHz dongle. Click Connect again and choose the other \u201c2.4G Dongle\u201d entry.',
+    )
+  }
+  let openError: unknown = null
+  for (const node of controls) {
+    try {
+      await openNode(node)
+    } catch (err) {
+      openError = err
+      continue
+    }
+    if (await probeWireless(node)) return node
+    await node.close().catch(() => {})
+  }
+  if (openError) throw openError
   return null
 }
 
+export interface ConnectOptions {
+  /**
+   * Asked before anything is sent when the chosen device does not call itself
+   * AK820. Resolve false to stop.
+   */
+  confirmUnknown: (productName: string) => Promise<boolean>
+}
+
 /**
- * Prompt the user to pick the keyboard (wired or dongle), then open the
- * best control interface:
- *
- *  1. 0xFF13 — legacy wired interface (`0x04` feature reports)
- *  2. dongle   — 0xFF60 32-byte interface (2.4 GHz `wireless-protocol.ts`)
- *  3. 0xFF68 / 0xFF60 — vendor `0xAA` interface with a usable output report
+ * Prompt the user to pick the keyboard (wired or dongle), then open its
+ * control interface. A wired pick never falls through to a dongle that is
+ * plugged in as well, and the other way round.
  */
-export async function connect(): Promise<HIDDevice> {
+export async function connect(options: ConnectOptions): Promise<HIDDevice> {
   if (!isWebHIDSupported()) {
     throw new Error(
       'WebHID is not available. Use a Chromium-based browser (Chrome/Edge) over HTTPS or localhost.',
     )
   }
+  if (!(await takeTabLock())) {
+    throw new Error(
+      'The keyboard is already connected in another tab of this page. Disconnect it there or close that tab, then try again.',
+    )
+  }
+  try {
+    return await openChosenDevice(options)
+  } catch (err) {
+    dropTabLock()
+    throw err
+  }
+}
 
+async function openChosenDevice(options: ConnectOptions): Promise<HIDDevice> {
   const devices = await navigator.hid.requestDevice({
     filters: PRODUCT_IDS.map((productId) => ({
       vendorId: VENDOR_ID,
@@ -233,62 +446,57 @@ export async function connect(): Promise<HIDDevice> {
     )
   }
 
-  const legacy =
-    devices.find((d) => usagePageOf(d) === LEGACY_USAGE_PAGE) ??
-    devices.find(
-      (d) =>
-        d.collections.some(
-          (c) => c.usagePage === CONTROL_USAGE_PAGE && c.usage === CONTROL_USAGE,
-        ),
-    )
+  const legacy = devices.find(isLegacyControl)
+  const wired = legacy ?? devices.find(isVendorControl)
 
-  const donglePicked = devices.some(isDongleNode)
-  const wireless = legacy ? null : await pickWireless(devices, donglePicked)
-
-  if (!legacy && donglePicked && !wireless) {
-    throw new Error(
-      "The 2.4 GHz dongle didn't answer on its control interface. Unplug and replug the dongle, then click Connect and choose the other \u201c2.4G Dongle\u201d entry in the browser dialog (the one with 32-byte reports).",
-    )
+  if (wired) {
+    if (
+      !looksLikeAk820(wired) &&
+      !(await options.confirmUnknown(wired.productName ?? ''))
+    ) {
+      throw new Error('Not connected. Nothing was sent to the device.')
+    }
+    await openNode(wired)
+    return adopt(wired, legacy ? 'legacy' : 'vendor')
   }
 
-  // Prefer the official 0xFF68 collection, then 0xFF60, and among equal
-  // usage pages the largest output report.
-  const score = (d: HIDDevice) => {
-    const page = usagePageOf(d)
-    const pref =
-      page === 0xff68
-        ? 3
-        : (VENDOR_USAGE_PAGES as readonly number[]).includes(page)
-          ? 2
-          : 1
-    return pref * 1000 + outputReportLength(d)
+  if (devices.some(isDongleNode)) {
+    const dongle = await openDongle(devices)
+    if (!dongle) {
+      throw new Error(
+        'The keyboard did not answer through the 2.4 GHz dongle. Set the switch on the keyboard to 2.4G, press any key to wake it, then click Connect again.',
+      )
+    }
+    return adopt(dongle, 'wireless')
   }
 
-  const vendor = devices
-    .filter((d) => outputReportLength(d) >= 8)
-    .sort((a, b) => score(b) - score(a))[0]
-
-  const chosen = legacy ?? wireless ?? vendor
-  if (!chosen) {
-    throw new Error(
-      'This device has no usable control interface. Connect the keyboard via USB-C, or plug in the 2.4 GHz dongle.',
-    )
-  }
-
-  if (!chosen.opened) await chosen.open()
-  device = chosen
-  transport = legacy ? 'legacy' : wireless ? 'wireless' : 'vendor'
-  // 0 means the interface advertises no output reports; frame builders then
-  // fall back to the protocol default (32 wireless / 64 wired).
-  reportLength = outputReportLength(chosen) || DEFAULT_REPORT_LENGTH
-  return device
+  throw new Error(
+    'This device has no usable control interface. Connect the keyboard via USB-C, or plug in the 2.4 GHz dongle.',
+  )
 }
 
+function adopt(d: HIDDevice, kind: Transport): HIDDevice {
+  device = d
+  transport = kind
+  reportLength =
+    kind === 'wireless' ? WIRELESS_REPORT_LENGTH : DEFAULT_REPORT_LENGTH
+  navigator.hid.addEventListener('disconnect', onHidDisconnect)
+  if (!d.opened) {
+    forgetDevice()
+    throw new Error('The keyboard was unplugged while connecting. Plug it in and click Connect again.')
+  }
+  return d
+}
+
+/** Close the connection, after the sequence that is running has finished. */
 export async function disconnect(): Promise<void> {
-  if (device?.opened) await device.close()
-  device = null
-  transport = 'legacy'
-  reportLength = DEFAULT_REPORT_LENGTH
+  const d = device
+  if (!d) return
+  await enqueue(async () => {
+    if (device !== d) return
+    forgetDevice()
+    if (d.opened) await d.close()
+  })
 }
 
 function requireDevice(): HIDDevice {
@@ -300,59 +508,85 @@ function requireDevice(): HIDDevice {
 
 // --- Legacy transport (`0x04` feature reports, wired USB) ---
 
-async function send(d: HIDDevice, payload: Uint8Array<ArrayBuffer>): Promise<void> {
-  await enqueueSend(async () => {
-    await d.sendFeatureReport(REPORT_ID, payload)
-    await wait(USB_PROCESSING_MS)
-  })
+async function writeFeature(
+  d: HIDDevice,
+  payload: Uint8Array<ArrayBuffer>,
+  pauseMs = USB_PROCESSING_MS,
+): Promise<void> {
+  await transfer(d, () => d.sendFeatureReport(REPORT_ID, payload))
+  await wait(pauseMs)
 }
 
-/** Read-back handshake mirrors the reference tools; failure is non-fatal. */
-async function handshake(d: HIDDevice): Promise<void> {
-  try {
-    await d.receiveFeatureReport(REPORT_ID)
-  } catch {
-    // Some firmware revisions don't answer the read; ignore as the native tools do.
-  }
+/**
+ * Read-back handshake, as in the reference tools. A failed read is not fatal:
+ * some firmware revisions don't answer it.
+ */
+async function readFeature(d: HIDDevice): Promise<Uint8Array | null> {
+  let reply: Uint8Array | null = null
+  await transfer(d, async () => {
+    try {
+      reply = bytesOf(await d.receiveFeatureReport(REPORT_ID))
+    } catch {
+      reply = null
+    }
+  })
   await wait(USB_PROCESSING_MS)
+  return reply
+}
+
+/**
+ * Read the answer to the final `04 02`. Keyboards answer a command with
+ * `04 <command> 00 <status>`, status FF or an empty report when they refuse it
+ * (wsclx/ak820pro-modder `docs/MACOS-800A.md`). Any other answer counts as
+ * confirmed, because older revisions are not documented. Some systems put the
+ * report ID in front.
+ */
+export function readSaveReply(reply: Uint8Array | null): SendResult {
+  if (!reply || reply.every((b) => b === 0)) return 'unconfirmed'
+  const at = reply[0] === 0 ? 1 : 0
+  const refused =
+    reply[at] === 0x04 && reply[at + 1] === 0x02 && reply[at + 3] === 0xff
+  return refused ? 'unconfirmed' : 'confirmed'
+}
+
+/**
+ * One settings change: reset → announce → data → save. If any step fails the
+ * rest is not sent, so a half-sent change is never saved.
+ */
+function sendLegacySetting(
+  d: HIDDevice,
+  announce: Uint8Array<ArrayBuffer>,
+  data: () => Uint8Array<ArrayBuffer>,
+): Promise<SendResult> {
+  return runSequence(d, async () => {
+    // The keyboard ignores a command that comes too soon after another one;
+    // music frames only pause 5 ms.
+    await wait(USB_PROCESSING_MS)
+    await writeFeature(d, resetStatePacket())
+    await writeFeature(d, announce)
+    await readFeature(d)
+    await writeFeature(d, data())
+    await writeFeature(d, savePacket())
+    return readSaveReply(await readFeature(d))
+  })
 }
 
 // --- Vendor transport (`0xAA` output reports, 0xFF68 wired USB) ---
 
-/**
- * Send one vendor frame and wait (briefly) for the matching input report.
- * The firmware acks commands with magic 0x55 + the same command byte;
- * missing acks are tolerated because some paths are fire-and-forget.
- */
-async function sendVendor(
+/** Send one vendor frame; the firmware acks with 0x55 + the same command. */
+function sendVendor(
   d: HIDDevice,
   frame: Uint8Array<ArrayBuffer>,
-  expectedCmd: number,
-  timeoutMs = VENDOR_ACK_TIMEOUT_MS,
-): Promise<void> {
-  await enqueueSend(async () => {
-    const ack = new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        d.removeEventListener('inputreport', onReport)
-        resolve()
-      }, timeoutMs)
-      function onReport(ev: HIDInputReportEvent) {
-        const data = new Uint8Array(
-          ev.data.buffer,
-          ev.data.byteOffset,
-          ev.data.byteLength,
-        )
-        if (data[0] !== MAGIC_IN || data[1] !== expectedCmd) return
-        clearTimeout(timer)
-        d.removeEventListener('inputreport', onReport)
-        resolve()
-      }
-      d.addEventListener('inputreport', onReport)
-    })
-
-    await d.sendReport(REPORT_ID, frame)
-    await ack
+): Promise<SendResult> {
+  return runSequence(d, async () => {
+    const acked = await sendAndAwait(
+      d,
+      () => transfer(d, () => d.sendReport(REPORT_ID, frame)),
+      (data) => data[0] === MAGIC_IN && data[1] === frame[1],
+      VENDOR_ACK_TIMEOUT_MS,
+    )
     await wait(10)
+    return acked ? 'confirmed' : 'unconfirmed'
   })
 }
 
@@ -363,108 +597,111 @@ export function supportsClockAndSleep(): boolean {
 
 // --- Wireless transport (2.4 GHz dongle, 32-byte output reports) ---
 
-/**
- * Send one dongle frame. The device acknowledges commands, but lighting is
- * fire-and-forget here: the UI stays responsive and a missing ack does not
- * mean the effect failed.
- */
-async function sendWireless(
+/** Send one dongle frame without waiting for the echo (music, clock stream). */
+function streamWireless(
   d: HIDDevice,
   frame: Uint8Array<ArrayBuffer>,
 ): Promise<void> {
-  await enqueueSend(async () => {
-    await d.sendReport(REPORT_ID, frame)
+  return runSequence(d, async () => {
+    await transfer(d, () => d.sendReport(REPORT_ID, frame))
     await wait(10)
+  })
+}
+
+/**
+ * Send one dongle frame and wait for its echo. A sleeping keyboard, or one
+ * switched to USB or Bluetooth, does not answer.
+ */
+function sendWireless(
+  d: HIDDevice,
+  frame: Uint8Array<ArrayBuffer>,
+): Promise<SendResult> {
+  return runSequence(d, async () => {
+    const acked = await sendAndAwait(
+      d,
+      () => transfer(d, () => d.sendReport(REPORT_ID, frame)),
+      (data) => isWirelessReply(data, frame[0]) && data[2] === frame[2],
+      WIRELESS_ACK_TIMEOUT_MS,
+    )
+    await wait(10)
+    return acked ? 'confirmed' : 'unconfirmed'
   })
 }
 
 // --- Public operations ---
 
-/** Sync the keyboard's LCD clock to a given time (defaults to "now"). */
-export async function syncTime(date: Date = new Date()): Promise<void> {
+/**
+ * Sync the keyboard's LCD clock to the computer's local time. The time is read
+ * when the time report goes out, not when the button was clicked.
+ */
+export async function syncTime(
+  now: () => Date = () => new Date(),
+): Promise<SendResult> {
   const d = requireDevice()
+  assertClockDate(now())
   if (transport === 'wireless') {
-    await sendWireless(
-      d,
-      buildWirelessFrame(
-        WirelessCmd.SYNC_TIME,
-        wirelessTimePayload(date),
-        { reportLength },
-      ),
-    )
-    return
+    return sendWireless(d, wirelessTimeFrame(now()))
   }
   if (transport !== 'legacy') {
     throw new Error(
       'Clock sync is not available on this wired interface yet.',
     )
   }
-  await send(d, resetStatePacket())
-  await send(d, configureTimePacket())
-  await handshake(d)
-  await send(d, timeDataPacket(date))
-  await send(d, savePacket())
-  await handshake(d)
+  return sendLegacySetting(d, configureTimePacket(), () => timeDataPacket(now()))
+}
+
+const wirelessTimeFrame = (date: Date) =>
+  buildWirelessFrame(WirelessCmd.SYNC_TIME, wirelessTimePayload(date))
+
+/** The once-per-second clock of the dongle link; answers are not awaited. */
+export async function streamTime(date: Date = new Date()): Promise<void> {
+  const d = requireDevice()
+  if (transport !== 'wireless') return
+  await streamWireless(d, wirelessTimeFrame(date))
 }
 
 /** Set the RGB lighting effect and its parameters. */
-export async function setLightingMode(opts: LightingOptions): Promise<void> {
+export async function setLightingMode(
+  opts: LightingOptions,
+): Promise<SendResult> {
   const d = requireDevice()
   if (transport === 'wireless') {
-    await sendWireless(
+    return sendWireless(
       d,
       buildWirelessFrame(
         WirelessCmd.SET_LED_EFFECT,
         wirelessLightingPayload(opts),
-        { reportLength },
       ),
     )
-    return
   }
-
   if (transport === 'vendor') {
-    const frame = buildVendorFrame(
-      VendorCmd.SET_LED_EFFECT,
-      lightingEffectPayload(opts),
-      { reportLength },
+    return sendVendor(
+      d,
+      buildVendorFrame(VendorCmd.SET_LED_EFFECT, lightingEffectPayload(opts), {
+        reportLength,
+      }),
     )
-    await sendVendor(d, frame, VendorCmd.SET_LED_EFFECT)
-    return
   }
-
-  await send(d, resetStatePacket())
-  await send(d, configureLightingPacket())
-  await handshake(d)
-  await send(d, lightingDataPacket(opts))
-  await send(d, savePacket())
-  await handshake(d)
+  const data = lightingDataPacket(opts)
+  return sendLegacySetting(d, configureLightingPacket(), () => data)
 }
 
 /** Set the auto-sleep timeout (see `SleepTimers`). */
-export async function setSleepTimer(timer: number): Promise<void> {
+export async function setSleepTimer(timer: number): Promise<SendResult> {
   const d = requireDevice()
   if (transport === 'wireless') {
-    await sendWireless(
+    return sendWireless(
       d,
-      buildWirelessFrame(
-        WirelessCmd.SET_SLEEP,
-        wirelessSleepPayload(timer),
-        { reportLength },
-      ),
+      buildWirelessFrame(WirelessCmd.SET_SLEEP, wirelessSleepPayload(timer)),
     )
-    return
   }
   if (transport !== 'legacy') {
     throw new Error(
       'The sleep timer is not available on this wired interface yet.',
     )
   }
-  await send(d, resetStatePacket())
-  await send(d, configureSleepPacket())
-  await handshake(d)
-  await send(d, sleepDataPacket(timer))
-  await send(d, savePacket())
-  await handshake(d)
+  const data = sleepDataPacket(timer)
+  return sendLegacySetting(d, configureSleepPacket(), () => data)
 }
 
 // --- Music mode (issue #3) ---
@@ -477,13 +714,12 @@ export async function setSleepTimer(timer: number): Promise<void> {
  * paced 5 ms before the preamble, 2 ms between data reports and 5 ms after
  * the commit (~23 fps max in the reference implementations).
  *
- * The frame is applied to the LED RAM and **not saved**: two independent
- * reverse-engineering sources (gha-projects/ak820-mac, DarkTiengo/ak820ctl —
- * the latter hardware-verified 2026-10-22) document that the keyboard falls
- * back to the last *saved* effect once frames stop. Flash wear is therefore
- * not expected, but callers should still cap the frame rate and stop cleanly
- * (restore a normal effect) — nobody has verified post-power-off behaviour
- * on every firmware revision.
+ * The frame is applied to the LED RAM and **not saved**: independent
+ * reverse-engineering sources (gha-projects/ak820-mac, hcristosm/ak820-linux,
+ * DarkTiengo/ak820ctl; the first and last tested on a real keyboard) document
+ * that the keyboard falls back to the last *saved* effect once frames stop.
+ * Nobody has verified this on every firmware revision, so callers must still
+ * cap the frame rate.
  *
  * @param colors a 512-byte payload as built by `packLiveColors()`
  */
@@ -496,15 +732,15 @@ export async function sendLiveFrame(
       'Live per-key colours only work over the wired USB interface (the dongle has a spectrum mode instead).',
     )
   }
-  await enqueueSend(async () => {
-    await d.sendFeatureReport(REPORT_ID, livePreamblePacket())
-    await wait(5)
+  if (colors.length !== LIVE_DATA_LENGTH) {
+    throw new RangeError(`A live frame needs ${LIVE_DATA_LENGTH} bytes.`)
+  }
+  await runSequence(d, async () => {
+    await writeFeature(d, livePreamblePacket(), 5)
     for (let i = 0; i < LIVE_CHUNKS; i++) {
-      await d.sendFeatureReport(REPORT_ID, colors.subarray(i * 64, (i + 1) * 64))
-      await wait(2)
+      await writeFeature(d, colors.slice(i * 64, (i + 1) * 64), 2)
     }
-    await d.sendFeatureReport(REPORT_ID, savePacket())
-    await wait(5)
+    await writeFeature(d, savePacket(), 5)
   })
 }
 
@@ -523,12 +759,11 @@ export async function sendMusicSpectrum(
       'The firmware music spectrum only works over the 2.4 GHz dongle (wired units use live per-key colours instead).',
     )
   }
-  await sendWireless(
+  await streamWireless(
     d,
     buildWirelessFrame(
       WirelessCmd.MUSIC_SPECTRUM,
       wirelessMusicSpectrumPayload(style, heights),
-      { reportLength },
     ),
   )
 }
