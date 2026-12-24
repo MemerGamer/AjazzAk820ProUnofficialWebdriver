@@ -30,8 +30,8 @@ export class ConnectError extends Error {
   }
 }
 
-const isLinux = () =>
-  /linux|cros/i.test(navigator.userAgent) && !isPhone()
+// Not ChromeOS: it has no terminal in which the permission steps would work.
+const isLinux = () => /linux/i.test(navigator.userAgent) && !isPhone()
 
 const isPhone = () => /android|iphone|ipad|mobile/i.test(navigator.userAgent)
 

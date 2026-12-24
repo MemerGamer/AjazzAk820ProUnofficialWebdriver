@@ -460,8 +460,11 @@ describe('first use', () => {
     expect(document.querySelector('pre')).toBeNull()
   })
 
-  it('names the other program elsewhere', async () => {
-    browser('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0.0.0')
+  it.each([
+    ['Windows', 'Windows NT 10.0; Win64; x64'],
+    ['ChromeOS', 'X11; CrOS x86_64 16181.61.0'],
+  ])('names the other program on %s', async (_name, system) => {
+    browser(`Mozilla/5.0 (${system}) Chrome/140.0.0.0`)
     await openPage(refused())
     await press(/^connect$/i)
     screen.getByText(/close the official ajazz software/i)

@@ -158,7 +158,15 @@ export const configureSleepPacket = () => {
 
 // --- Data packets ---
 
-/** Clock sync data: encodes a local Date for the keyboard's LCD clock. */
+/**
+ * Clock sync data: encodes a local Date for the keyboard's LCD clock.
+ *
+ * Byte 10 is the weekday, Sunday = 0, as over the dongle. Early tools (and this
+ * app, before) always sent 4 there, copied from a capture made on a Thursday.
+ * Sent as the weekday to real keyboards by hcristosm/ak820-linux and
+ * igordev96/AJAZZ-AK820-Pro-Driver (PID 8009, the latter from a capture of the
+ * official driver) and by lexis-el/AK820-PRO-MAC (PID 800A).
+ */
 export const timeDataPacket = (date: Date) => {
   assertClockDate(date)
   const p = packet()
@@ -172,7 +180,7 @@ export const timeDataPacket = (date: Date) => {
   p[7] = date.getMinutes()
   p[8] = date.getSeconds()
   p[9] = 0x00
-  p[10] = 0x04
+  p[10] = date.getDay()
   p[62] = 0xaa
   p[63] = 0x55
   return p

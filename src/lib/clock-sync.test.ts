@@ -45,6 +45,21 @@ describe('isClockSyncDue', () => {
 })
 
 describe('the local time that is sent', () => {
+  it('matches the official driver over the cable', () => {
+    // Captured on Thursday 2026-10-29, igordev96/AJAZZ-AK820-Pro-Driver.
+    const p = [...timeDataPacket(new Date(2026, 9, 29, 20, 40, 26))]
+    expect(p.slice(0, 11)).toEqual([0, 1, 0x5a, 0x1a, 0x0a, 0x1d, 0x14, 0x28, 0x1a, 0, 4])
+    expect(p.slice(11, 62).every((b) => b === 0)).toBe(true)
+    expect(p.slice(62)).toEqual([0xaa, 0x55])
+  })
+
+  it('has the same weekday over the cable and the dongle, across the year change', () => {
+    // 2026-12-27 is a Sunday.
+    const week = [27, 28, 29, 30, 31, 32, 33].map((day) => new Date(2026, 11, day))
+    expect(week.map((d) => timeDataPacket(d)[10])).toEqual([0, 1, 2, 3, 4, 5, 6])
+    expect(week.map((d) => wirelessTimePayload(d)[10])).toEqual([0, 1, 2, 3, 4, 5, 6])
+  })
+
   const wired = (d: Date) => [...timeDataPacket(d).slice(3, 9)]
   const dongle = (d: Date) => [...wirelessTimePayload(d).slice(3, 9)]
 
