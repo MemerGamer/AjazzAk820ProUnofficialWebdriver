@@ -29,6 +29,8 @@ import type { LightingState } from '../lib/use-lighting'
 const KEYS: LayoutKey[] = getKeys()
 const KEY_POS = KEYS.map((k) => ({ x: k.x, y: k.y, id: k.id }))
 
+const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
+
 const LED_IDS = ['ledC', 'ledW', 'ledB'] as const
 type LedId = (typeof LED_IDS)[number]
 
@@ -42,7 +44,7 @@ interface KeyboardPreviewProps {
 }
 
 export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
-  const keyEls = useRef<Array<HTMLButtonElement | null>>([])
+  const keyEls = useRef<Array<HTMLDivElement | null>>([])
   const containerRef = useRef<HTMLDivElement | null>(null)
   const lightingRef = useRef(lighting)
   const active = useRef<ActivePress[]>([])
@@ -59,15 +61,24 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
     startRect: Rect
   } | null>(null)
 
+  const [reducedMotion, setReducedMotion] = useState(false)
+  useEffect(() => {
+    const query = window.matchMedia?.(REDUCED_MOTION)
+    if (!query) return
+    const update = () => setReducedMotion(query.matches)
+    update()
+    query.addEventListener?.('change', update)
+    return () => query.removeEventListener?.('change', update)
+  }, [])
+
+  // Reduced motion shows one still picture, so it has to follow the settings.
+  const still = reducedMotion ? lighting : null
+
   useEffect(() => {
     lightingRef.current = lighting
   }, [lighting])
 
   useEffect(() => {
-    const reduce =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-
     let raf = 0
     startRef.current = performance.now()
 
@@ -96,7 +107,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
       }
     }
 
-    if (reduce) {
+    if (still) {
       paint(0)
       return
     }
@@ -124,7 +135,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
       cancelAnimationFrame(raf)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [still])
 
   const press = (key: LayoutKey) => {
     const t = (performance.now() - startRef.current) / 1000
@@ -303,6 +314,9 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
           so percent-based rects line up with the calibrated pixel positions. */}
       <div
         ref={containerRef}
+        // One picture for screen readers, not 80 keys that do nothing.
+        role={calibrating ? undefined : 'img'}
+        aria-label={`Preview of the keyboard with the effect ${lighting.mode}`}
         className="relative w-full overflow-hidden rounded-2xl border border-slate-700"
         style={{
           aspectRatio: `${IMG_W} / ${IMG_H}`,
@@ -310,12 +324,14 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
           ['--u' as string]: '5.1cqw',
         }}
       >
-        <img
-          src="/keyboard-ref.jpg"
-          aria-hidden
-          className="absolute inset-0 h-full w-full object-cover"
-          style={{ opacity: calibrating ? refOpacity : 0 }}
-        />
+        {import.meta.env.DEV && calibrating && (
+          <img
+            src="/keyboard-ref.jpg"
+            alt=""
+            className="absolute inset-0 h-full w-full object-cover"
+            style={{ opacity: refOpacity }}
+          />
+        )}
 
         <div
           className="absolute inset-0"
@@ -325,9 +341,8 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
             const id = `k${k.id}`
             const r = rectFor(id)
             return (
-              <button
+              <div
                 key={id}
-                type="button"
                 ref={(el) => { keyEls.current[k.id] = el }}
                 onPointerDown={(e) => {
                   if (calibrating) {
@@ -340,7 +355,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
                   if (!calibrating && e.buttons > 0) press(k)
                 }}
                 onKeyDown={nudge(id)}
-                tabIndex={calibrating ? 0 : -1}
+                tabIndex={calibrating ? 0 : undefined}
                 className="flex items-center justify-center overflow-hidden rounded-[3px] bg-slate-800 text-slate-900/70 select-none"
                 style={{
                   ...rectStyle(r),
@@ -354,7 +369,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
                   {k.label}
                 </span>
                 {calibrating && <ResizeHandle id={id} />}
-              </button>
+              </div>
             )
           })}
 
@@ -362,7 +377,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
             style={{ ...rectStyle(rectFor('p:knob')), overflow: 'visible', outline }}
             onPointerDown={beginDrag('p:knob', 'move')}
             onKeyDown={nudge('p:knob')}
-            tabIndex={calibrating ? 0 : -1}
+            tabIndex={calibrating ? 0 : undefined}
           >
             <Knob />
             {calibrating && <ResizeHandle id="p:knob" />}
@@ -380,7 +395,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
                 style={{ ...rectStyle(rectFor(`p:${nav}`)), outline }}
                 onPointerDown={beginDrag(`p:${nav}`, 'move')}
                 onKeyDown={nudge(`p:${nav}`)}
-                tabIndex={calibrating ? 0 : -1}
+                tabIndex={calibrating ? 0 : undefined}
               >
                 <NavKey label={label} />
                 {calibrating && <ResizeHandle id={`p:${nav}`} />}
@@ -394,7 +409,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
                 }}
                 onPointerDown={beginDrag(`l:${led}`, 'move')}
                 onKeyDown={nudge(`l:${led}`)}
-                tabIndex={calibrating ? 0 : -1}
+                tabIndex={calibrating ? 0 : undefined}
               >
                 <ConnectionLed letter={letter} />
                 {calibrating && <ResizeHandle id={`l:${led}`} />}
@@ -406,7 +421,7 @@ export function KeyboardPreview({ lighting, now }: KeyboardPreviewProps) {
             style={{ ...rectStyle(rectFor('p:tft')), outline }}
             onPointerDown={beginDrag('p:tft', 'move')}
             onKeyDown={nudge('p:tft')}
-            tabIndex={calibrating ? 0 : -1}
+            tabIndex={calibrating ? 0 : undefined}
           >
             <TftScreen now={now} />
             {calibrating && <ResizeHandle id="p:tft" />}

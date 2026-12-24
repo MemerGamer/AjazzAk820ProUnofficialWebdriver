@@ -27,7 +27,6 @@
   },
   "devDependencies": {
     "@netlify/vite-plugin-tanstack-start": "^1.2.15",
-    "@tailwindcss/typography": "^0.5.16",
     "@tanstack/devtools-vite": "latest",
     "@tanstack/router-cli": "1.168.0",
     "@testing-library/dom": "^10.4.1",
@@ -49,7 +48,6 @@
     ]
   },
   "overrides": {
-    "postcss-selector-parser": "6.1.5",
     "@netlify/edge-bundler": {
       "tar": "^8.0.2"
     },

@@ -52,7 +52,7 @@ export const openFailedError = (cause: unknown) =>
   new ConnectError(
     'open-failed',
     isLinux()
-      ? 'The browser found the keyboard but may not open it. On Linux your user needs permission first; the steps are below.'
+      ? 'The browser found the keyboard but may not open it. On Linux your user needs permission first. Follow the steps under "Give your user access to the keyboard".'
       : 'The browser found the keyboard but could not open it. Another program probably has it open: close the official Ajazz software and similar tools, unplug the keyboard, plug it back in and click Connect again.',
     { cause },
   )

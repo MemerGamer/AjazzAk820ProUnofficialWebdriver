@@ -403,6 +403,22 @@ export function Configurator() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSync, locked, usbOnly, wireless, now])
 
+  /** Arrow keys, Home and End move between the tabs. */
+  function handleTabKey(e: React.KeyboardEvent) {
+    const from = TABS.findIndex((t) => t.id === tab)
+    const to = {
+      ArrowLeft: from - 1,
+      ArrowRight: from + 1,
+      Home: 0,
+      End: TABS.length - 1,
+    }[e.key]
+    if (to === undefined) return
+    e.preventDefault()
+    const next = TABS[(to + TABS.length) % TABS.length].id
+    setTab(next)
+    document.getElementById(`tab-${next}`)?.focus()
+  }
+
   return (
     <div className="mx-auto max-w-2xl px-4 py-10">
       <header className="mb-6 flex items-center gap-3">
@@ -466,15 +482,25 @@ export function Configurator() {
         </div>
       )}
 
-      <nav className="mt-6 flex gap-1 rounded-lg bg-slate-800/60 p-1">
+      <div
+        role="tablist"
+        aria-label="Settings"
+        onKeyDown={handleTabKey}
+        className="mt-6 flex gap-1 rounded-lg bg-slate-800/60 p-1"
+      >
         {TABS.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
+            id={`tab-${id}`}
             type="button"
+            role="tab"
+            aria-selected={tab === id}
+            aria-controls="settings-panel"
+            tabIndex={tab === id ? 0 : -1}
             onClick={() => setTab(id)}
-            className={`flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition ${
+            className={`flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-md px-1 py-2 sm:flex-row sm:gap-2 sm:px-3 text-sm font-medium transition ${
               tab === id
-                ? 'bg-indigo-500 text-white'
+                ? 'bg-indigo-600 text-white'
                 : 'text-slate-300 hover:bg-slate-700/60'
             }`}
           >
@@ -482,9 +508,13 @@ export function Configurator() {
             {label}
           </button>
         ))}
-      </nav>
+      </div>
 
-      <section className="mt-4 rounded-xl border border-slate-700 bg-slate-800/40 p-6">
+      <section
+        id="settings-panel"
+        role="tabpanel"
+        aria-labelledby={`tab-${tab}`}
+        className="mt-4 rounded-xl border border-slate-700 bg-slate-800/40 p-6">
         {tab === 'clock' && (
           <ClockPanel
             disabled={locked}
@@ -538,7 +568,7 @@ export function Configurator() {
 
       <StatusLine status={status} />
 
-      <p className="mt-6 text-center text-xs text-slate-500">
+      <p className="mt-6 text-center text-xs text-slate-400">
         Works over USB-C and the 2.4 GHz dongle. Requires a Chromium-based
         browser. The preview shows what will be sent — the keyboard can&apos;t
         report its own state back.
@@ -567,7 +597,7 @@ function EffectSummary({ lighting }: { lighting: LightingState }) {
         <span className="text-slate-600">·</span>
         <span>brightness {lighting.brightness}/5</span>
       </div>
-      <p className="mt-1 text-xs text-slate-500">
+      <p className="mt-1 text-xs text-slate-400">
         {EFFECT_DESCRIPTIONS[lighting.mode]}
       </p>
     </div>
@@ -589,7 +619,10 @@ function LinuxHelp() {
       <ol className="mt-2 list-decimal space-y-2 pl-5">
         <li>
           Run this in a terminal:
-          <pre className="mt-1 overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300">
+          <pre
+            tabIndex={0} // so that the keyboard can scroll it
+            className="mt-1 overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300"
+          >
             {UDEV_COMMANDS}
           </pre>
         </li>
@@ -647,7 +680,7 @@ function RestoreNotice({
           type="button"
           onClick={onRestore}
           disabled={disabled}
-          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
+          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-800 disabled:opacity-50"
         >
           {known ? 'Restore lighting' : 'Send the lighting shown'}
         </button>
@@ -694,7 +727,7 @@ function UnknownDeviceNotice({
         <button
           type="button"
           onClick={() => onDecide(true)}
-          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-600"
+          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-800"
         >
           It is an AK820 Pro, connect
         </button>
@@ -752,7 +785,7 @@ function ConnectionBar({
           type="button"
           onClick={onConnect}
           disabled={!supported || busy}
-          className="flex items-center gap-2 rounded-md bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+          className="flex items-center gap-2 rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50"
         >
           <PlugZap className="h-4 w-4" />
           Connect
@@ -805,7 +838,7 @@ function ClockPanel({
         type="button"
         disabled={disabled || usbOnly}
         onClick={onSync}
-        className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+        className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-600 px-4 py-3 font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50"
       >
         <RefreshCw className="h-4 w-4" />
         Sync to system time
@@ -930,7 +963,7 @@ function LightingPanel({
         type="button"
         disabled={disabled}
         onClick={onApply}
-        className="w-full rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+        className="w-full rounded-md bg-indigo-600 px-4 py-3 font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50"
       >
         Apply lighting
       </button>
@@ -961,7 +994,9 @@ function MusicPanel({
   const [hostStyle, setHostStyle] = useState<HostStyle>('level')
   const [dongleStyle, setDongleStyle] = useState(1)
   const [sensitivityPct, setSensitivityPct] = useState(100)
-  const [beatPulse, setBeatPulse] = useState(true)
+  const [beatPulse, setBeatPulse] = useState(
+    () => !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
+  )
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([])
   const [deviceId, setDeviceId] = useState('')
   const [deviceError, setDeviceError] = useState('')
@@ -1039,7 +1074,7 @@ function MusicPanel({
                 ))}
               </select>
             ) : (
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-400">
                 {deviceError ||
                   'Loading the device list — allow microphone access when asked (it is not used for listening).'}
               </p>
@@ -1082,28 +1117,33 @@ function MusicPanel({
           min={25}
           max={400}
           suffix="%"
+          disabled={disabled || active}
           onChange={setSensitivityPct}
         />
 
-        <Field label="Beat pulse">
-          <label className="flex items-center gap-2 text-sm text-slate-300">
-            <input
-              type="checkbox"
-              checked={beatPulse}
-              disabled={disabled || active}
-              onChange={(e) => setBeatPulse(e.target.checked)}
-              className="h-4 w-4 accent-indigo-500"
-            />
-            Boost the bars on detected kicks (beat detection)
-          </label>
-        </Field>
+        <label className="flex items-center gap-2 text-sm text-slate-300">
+          <input
+            type="checkbox"
+            checked={beatPulse}
+            disabled={disabled || active}
+            onChange={(e) => setBeatPulse(e.target.checked)}
+            className="h-4 w-4 shrink-0 accent-indigo-500"
+          />
+          Beat pulse: make the bars brighter on every beat
+        </label>
       </div>
+
+      <p className="rounded-md border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200">
+        Warning: in music mode the keyboard lights can flash quickly. Do not use
+        it if flashing lights can cause you or someone near you a seizure or a
+        migraine.
+      </p>
 
       {state === 'on' ? (
         <button
           type="button"
           onClick={onStop}
-          className="flex w-full items-center justify-center gap-2 rounded-md bg-red-500 px-4 py-3 font-medium text-white transition hover:bg-red-400"
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-red-700 px-4 py-3 font-medium text-white transition hover:bg-red-800"
         >
           <Square className="h-4 w-4" />
           Stop music mode
@@ -1123,7 +1163,7 @@ function MusicPanel({
               beatPulse,
             })
           }
-          className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+          className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-600 px-4 py-3 font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50"
         >
           <AudioLines className="h-4 w-4" />
           Start music mode
@@ -1142,7 +1182,10 @@ function MusicPanel({
             that plays on that output (whole-system audio). To follow just one
             app, route only it into a private sink and pick its monitor:
           </p>
-          <pre className="overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300">
+          <pre
+            tabIndex={0}
+            className="overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300"
+          >
             {`pactl load-module module-null-sink sink_name=ajazz_music \\
     sink_properties=device.description=Ajazz-Music
 pactl load-module module-loopback source=ajazz_music.monitor   # keeps Spotify audible for you
@@ -1171,7 +1214,7 @@ pactl move-sink-input INDEX ajazz_music    # send only Spotify there`}
         </div>
       </details>
 
-      <p className="text-xs text-slate-500">
+      <p className="text-xs text-slate-400">
         Experimental and opt-in. Frames are streamed to the keyboard&apos;s LED
         RAM (20 per second, skipped while silent) and are not written to its
         saved settings. {wireless
@@ -1238,7 +1281,7 @@ function SleepPanel({
         onClick={() =>
           run('Setting sleep timer', () => setSleepTimer(SleepTimers[value]))
         }
-        className="w-full rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
+        className="w-full rounded-md bg-indigo-600 px-4 py-3 font-medium text-white transition hover:bg-indigo-700 disabled:opacity-50"
       >
         Apply sleep timer
       </button>
@@ -1275,6 +1318,7 @@ function Slider({
   min = 0,
   max,
   suffix = '',
+  disabled = false,
   onChange,
 }: {
   label: string
@@ -1282,6 +1326,7 @@ function Slider({
   min?: number
   max: number
   suffix?: string
+  disabled?: boolean
   onChange: (n: number) => void
 }) {
   return (
@@ -1291,15 +1336,15 @@ function Slider({
         min={min}
         max={max}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="w-full accent-indigo-500"
+        className="w-full accent-indigo-500 disabled:opacity-50"
       />
     </Field>
   )
 }
 
 function StatusLine({ status }: { status: Status }) {
-  if (status.kind === 'idle') return null
   const colour = {
     busy: 'text-slate-300',
     ok: 'text-emerald-400',
@@ -1308,9 +1353,15 @@ function StatusLine({ status }: { status: Status }) {
     idle: '',
   }[status.kind]
   return (
-    <p className={`mt-4 flex items-center justify-center gap-2 text-sm ${colour}`}>
-      {status.kind === 'busy' && <RefreshCw className="h-4 w-4 animate-spin" />}
-      {status.message}
+    // Always on the page, so that screen readers read out what changes in it.
+    <p
+      role="status"
+      className={`mt-4 flex min-h-5 items-center justify-center gap-2 text-sm ${colour}`}
+    >
+      {status.kind === 'busy' && (
+        <RefreshCw className="h-4 w-4 shrink-0 motion-safe:animate-spin" />
+      )}
+      {status.kind !== 'idle' && status.message}
     </p>
   )
 }
