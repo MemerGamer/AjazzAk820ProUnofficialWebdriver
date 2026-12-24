@@ -11,6 +11,8 @@ import {
 } from '../test/fake-hid'
 import type { AudioCapture } from '../lib/music-stream'
 
+declare const jsdom: { window: Window } // set by the jsdom test environment
+
 /** A sound source the test controls; the level changes on every frame. */
 class FakeCapture {
   closed = false
@@ -70,6 +72,9 @@ beforeEach(() => {
   vi.useFakeTimers()
   // Reduced motion: the preview paints once instead of on every frame.
   window.matchMedia = (() => ({ matches: true })) as unknown as typeof window.matchMedia
+  // Newer Node versions have an empty `localStorage` of their own, which hides
+  // the one of the test browser.
+  vi.stubGlobal('localStorage', jsdom.window.localStorage)
   localStorage.clear()
   captures = []
   startCapture = async () => {
