@@ -5,8 +5,10 @@
 # "usb") rules are included.
 #
 # Install:
-#   sudo cp udev/99-ajazz-ak820pro.rules /etc/udev/rules.d/
+#   sudo cp udev/70-ajazz-ak820pro.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Keep the number below 73: systemd's 73-seat-late.rules acts on the uaccess tag.
 
 # Wired keyboard + dongle: HID nodes (WebHID endpoint)
 KERNEL=="hidraw*", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8009", MODE="0660", GROUP="input", TAG+="uaccess"

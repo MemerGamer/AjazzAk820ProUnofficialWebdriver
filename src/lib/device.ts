@@ -60,6 +60,7 @@ import {
   wirelessSleepPayload,
   wirelessTimePayload,
 } from './wireless-protocol'
+import { blockedError, cancelledError, openFailedError } from './help'
 import {
   LIVE_CHUNKS,
   LIVE_DATA_LENGTH,
@@ -239,7 +240,13 @@ async function withTimeout<T>(op: Promise<T>, onTimeout: () => Error): Promise<T
  */
 async function transfer<T>(d: HIDDevice, op: () => Promise<T>): Promise<T> {
   assertCurrent(d)
-  return withTimeout(op(), () => {
+  const sent = op().catch((cause: unknown) => {
+    throw new Error(
+      'The keyboard did not accept a command, so the rest was not sent. Try again. If it keeps failing, unplug the keyboard and plug it back in.',
+      { cause },
+    )
+  })
+  return withTimeout(sent, () => {
     loseConnection('silent')
     return new Error(
       'The keyboard stopped answering, so the connection was closed. Unplug it, plug it back in and click "Connect".',
@@ -325,7 +332,9 @@ export const looksLikeAk820 = (d: HIDDevice) =>
 async function openNode(d: HIDDevice): Promise<void> {
   if (d.opened) return
   await withTimeout(
-    d.open(),
+    d.open().catch((cause: unknown) => {
+      throw openFailedError(cause)
+    }),
     () => new Error('The device did not open. Unplug it, plug it back in and try again.'),
   )
 }
@@ -433,18 +442,18 @@ export async function connect(options: ConnectOptions): Promise<HIDDevice> {
 }
 
 async function openChosenDevice(options: ConnectOptions): Promise<HIDDevice> {
-  const devices = await navigator.hid.requestDevice({
-    filters: PRODUCT_IDS.map((productId) => ({
-      vendorId: VENDOR_ID,
-      productId,
-    })),
-  })
+  const devices = await navigator.hid
+    .requestDevice({
+      filters: PRODUCT_IDS.map((productId) => ({
+        vendorId: VENDOR_ID,
+        productId,
+      })),
+    })
+    .catch((cause: unknown) => {
+      throw blockedError(cause)
+    })
 
-  if (devices.length === 0) {
-    throw new Error(
-      'No Ajazz AK820 Pro selected. Pick the keyboard (USB) or its 2.4 GHz dongle in the browser dialog.',
-    )
-  }
+  if (devices.length === 0) throw cancelledError()
 
   const legacy = devices.find(isLegacyControl)
   const wired = legacy ?? devices.find(isVendorControl)

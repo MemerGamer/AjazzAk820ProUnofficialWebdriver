@@ -59,6 +59,13 @@ import {
 } from '../lib/music-stream'
 import { buildMusicKeys, createMusicAnalyzer, type HostStyle } from '../lib/music-engine'
 import { getKeys } from '../lib/keyboard-layout'
+import { type ClockSync, clockSyncAt, isClockSyncDue } from '../lib/clock-sync'
+import {
+  audioErrorMessage,
+  needsLinuxPermission,
+  UDEV_COMMANDS,
+  unsupportedMessage,
+} from '../lib/help'
 import { packLiveColors } from '../lib/music-protocol'
 import { KeyboardPreview } from './KeyboardPreview'
 
@@ -129,6 +136,12 @@ export function Configurator() {
   const [restoreNotice, setRestoreNotice] = useState<RestoreReason | null>(null)
   const lostRef = useRef(false)
 
+  const [linuxHelp, setLinuxHelp] = useState(false)
+
+  // --- Hourly clock sync over the cable ---
+  const [autoSync, setAutoSync] = useState(false)
+  const lastSync = useRef<ClockSync | null>(null)
+
   /** Stop the music loop and close the audio stream (no device I/O). */
   function haltMusic() {
     musicSession.current++
@@ -181,7 +194,7 @@ export function Configurator() {
     } catch (err) {
       if (session !== musicSession.current) return
       haltMusic()
-      setStatus({ kind: 'error', message: errorText(err) })
+      setStatus({ kind: 'error', message: audioErrorMessage(err) })
     }
   }
 
@@ -258,8 +271,13 @@ export function Configurator() {
 
   // Shared clock tick for the preview's TFT and the Clock tab.
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 1000)
-    return () => clearInterval(t)
+    const tick = () => setNow(new Date())
+    const t = setInterval(tick, 1000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', tick)
+    }
   }, [])
 
   const busy = status.kind === 'busy'
@@ -302,11 +320,18 @@ export function Configurator() {
     } catch (err) {
       // When the connection was lost, that message is already on the page.
       if (!lostRef.current) setStatus({ kind: 'error', message: errorText(err) })
+      setLinuxHelp(needsLinuxPermission(err))
       return 'failed'
     }
   }
 
+  function syncClock(message: string) {
+    lastSync.current = clockSyncAt(new Date())
+    return run(message, () => syncTime())
+  }
+
   async function handleConnect() {
+    setLinuxHelp(false)
     await run('Connecting', async () => {
       const dev = await connect({
         confirmUnknown: (name) =>
@@ -328,6 +353,7 @@ export function Configurator() {
   }
 
   function showDisconnected() {
+    lastSync.current = null
     setConnected(false)
     setDeviceName('')
     setWireless(false)
@@ -368,6 +394,15 @@ export function Configurator() {
 
   const locked = !connected || busy || music !== 'off'
 
+  // Over the dongle the time is streamed instead (see above). `now` ticks once
+  // a second, and at once when a sleeping tab or computer wakes up.
+  useEffect(() => {
+    if (!autoSync || locked || usbOnly || wireless) return
+    if (isClockSyncDue(lastSync.current, now)) void syncClock('Auto-syncing clock')
+    // `syncClock` is new on every render, and `now` already changes each second.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSync, locked, usbOnly, wireless, now])
+
   return (
     <div className="mx-auto max-w-2xl px-4 py-10">
       <header className="mb-6 flex items-center gap-3">
@@ -396,6 +431,8 @@ export function Configurator() {
           onDisconnect={handleDisconnect}
         />
       </div>
+
+      {linuxHelp && !connected && <LinuxHelp />}
 
       {unknownDevice && (
         <UnknownDeviceNotice
@@ -453,7 +490,9 @@ export function Configurator() {
             disabled={locked}
             usbOnly={usbOnly}
             wireless={wireless}
-            run={run}
+            auto={autoSync}
+            setAuto={setAutoSync}
+            onSync={() => void syncClock('Syncing clock')}
             now={now}
           />
         )}
@@ -538,8 +577,25 @@ function EffectSummary({ lighting }: { lighting: LightingState }) {
 function UnsupportedNotice() {
   return (
     <div className="mb-6 rounded-lg border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200">
-      Your browser doesn&apos;t support WebHID. Use Chrome, Edge, or another
-      Chromium-based browser over HTTPS or localhost.
+      {unsupportedMessage()}
+    </div>
+  )
+}
+
+function LinuxHelp() {
+  return (
+    <div className="mt-3 rounded-lg border border-slate-600 bg-slate-800/60 px-4 py-3 text-sm text-slate-200">
+      <p className="font-medium">Give your user access to the keyboard</p>
+      <ol className="mt-2 list-decimal space-y-2 pl-5">
+        <li>
+          Run this in a terminal:
+          <pre className="mt-1 overflow-x-auto rounded bg-slate-950 p-2 text-[11px] leading-relaxed text-slate-300">
+            {UDEV_COMMANDS}
+          </pre>
+        </li>
+        <li>Unplug the keyboard or the dongle and plug it back in.</li>
+        <li>Click Connect again.</li>
+      </ol>
     </div>
   )
 }
@@ -710,37 +766,19 @@ function ClockPanel({
   disabled,
   usbOnly,
   wireless,
-  run,
+  auto,
+  setAuto,
+  onSync,
   now,
 }: {
   disabled: boolean
   usbOnly: boolean
   wireless: boolean
-  run: RunFn
+  auto: boolean
+  setAuto: (on: boolean) => void
+  onSync: () => void
   now: Date
 }) {
-  const [auto, setAuto] = useState(false)
-  const autoRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  // `run` is re-created on every parent render (the clock ticks once a second),
-  // so keeping it in a ref stops the hourly interval from being reset forever.
-  const runRef = useRef(run)
-  useEffect(() => {
-    runRef.current = run
-  }, [run])
-
-  // Wired: re-sync hourly while "auto" is on (the LCD clock drifts over time).
-  // Wireless streams every second from `Configurator`, so this is unnecessary.
-  useEffect(() => {
-    if (!auto || disabled || usbOnly || wireless) return
-    autoRef.current = setInterval(
-      () => runRef.current('Auto-syncing clock', () => syncTime()),
-      60 * 60 * 1000,
-    )
-    return () => {
-      if (autoRef.current) clearInterval(autoRef.current)
-    }
-  }, [auto, disabled, usbOnly, wireless])
-
   return (
     <div className="space-y-5">
       <div>
@@ -766,7 +804,7 @@ function ClockPanel({
       <button
         type="button"
         disabled={disabled || usbOnly}
-        onClick={() => run('Syncing clock', () => syncTime())}
+        onClick={onSync}
         className="flex w-full items-center justify-center gap-2 rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
       >
         <RefreshCw className="h-4 w-4" />
@@ -782,7 +820,8 @@ function ClockPanel({
       {wireless ? (
         <p className="text-xs text-emerald-300">
           Over 2.4 GHz the time is streamed to the keyboard every second while
-          this page is open.
+          this page is open. While its tab is in the background the browser may
+          slow this down to once a minute.
         </p>
       ) : (
         <label className="flex items-center gap-2 text-sm text-slate-300">
@@ -793,7 +832,7 @@ function ClockPanel({
             onChange={(e) => setAuto(e.target.checked)}
             className="h-4 w-4 rounded border-slate-600 bg-slate-800 accent-indigo-500"
           />
-          Re-sync automatically every hour
+          Re-sync now and then every hour while this page is open
         </label>
       )}
     </div>
@@ -940,7 +979,7 @@ function MusicPanel({
         setDeviceId((cur) => (d.some((x) => x.deviceId === cur) ? cur : d[0]?.deviceId ?? ''))
       })
       .catch((err) => {
-        if (alive) setDeviceError(err instanceof Error ? err.message : String(err))
+        if (alive) setDeviceError(audioErrorMessage(err))
       })
     return () => {
       alive = false

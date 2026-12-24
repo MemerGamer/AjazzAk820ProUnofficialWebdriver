@@ -163,7 +163,7 @@ export function wirelessMusicSpectrumPayload(
  * while connected over the dongle:
  * `00 01 5a 1a 0b 02 15 2d 17 00 01 00 00 00 aa 55`
  * (`[3]=year-2000, [4]=month, [5]=day, [6]=hour, [7]=minute, [8]=second,
- * [10]=ISO weekday, Mon=1`).
+ * [10]=weekday, Sunday=0`).
  */
 export function wirelessTimePayload(
   date: Date = new Date(),
@@ -180,7 +180,7 @@ export function wirelessTimePayload(
   p[7] = date.getMinutes() & 0xff
   p[8] = date.getSeconds() & 0xff
   p[9] = 0
-  p[10] = (((date.getDay() + 6) % 7) + 1) & 0xff
+  p[10] = date.getDay()
   p[14] = 0xaa
   p[15] = 0x55
   return p

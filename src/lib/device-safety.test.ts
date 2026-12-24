@@ -347,7 +347,7 @@ describe('choosing the device', () => {
     const tab = await openTab()
     await expect(done(tab.connect(ask))).rejects.toThrow(/press any key to wake it/)
     dongle.openError = new DOMException('Failed to open the device.', 'NotAllowedError')
-    await expect(done(tab.connect(ask))).rejects.toThrow(/Failed to open/)
+    await expect(done(tab.connect(ask))).rejects.toThrow(/could not open it|may not open it/)
   })
 })
 
@@ -372,7 +372,7 @@ describe('two tabs', () => {
     const { hid } = installFakeHid()
     const one = await openTab()
     const two = await openTab()
-    await expect(done(one.connect(ask))).rejects.toThrow(/No Ajazz/)
+    await expect(done(one.connect(ask))).rejects.toThrow(/No device was chosen/)
     hid.picked = [kb]
     await done(two.connect(ask))
     hid.unplug(kb)
