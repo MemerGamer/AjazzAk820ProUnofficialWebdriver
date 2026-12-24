@@ -213,7 +213,7 @@ export const DEFAULT_KEY_RESPONSE = 2
  * System settings data. One packet carries several settings at once and the
  * keyboard cannot report them back:
  *
- *   [1] 0x01, [2..4] Win / Alt+F4 / Alt+Tab locks, [5] Fn mode,
+ *   [1] 0x01, [2..4] Win, Alt+F4 and Alt+Tab locks, [5] Fn mode,
  *   [6] sleep timeout 0-3, [8] key response time 1-5, [62..63] AA 55
  *
  * So setting the sleep timeout also puts the other fields back to the official
@@ -221,10 +221,17 @@ export const DEFAULT_KEY_RESPONSE = 2
  *
  * Early tools (and this app, before) wrote the timeout to byte 8. That set the
  * key response time instead, and the zero in byte 6 meant "never sleep":
- * https://github.com/gohv/EPOMAKER-Ajazz-AK820-Pro/issues/4. Sources for this
- * layout: gha-projects/ak820-mac `docs/PROTOCOL.md` (official driver, function
- * 0x414060, PIDs 8009 and 800A) and the captures from the official driver in
- * gohv/EPOMAKER-Ajazz-AK820-Pro `src/protocol.rs` (PID 800A).
+ * https://github.com/gohv/EPOMAKER-Ajazz-AK820-Pro/issues/4. Sources:
+ *
+ *  - PID 8009: captured from the official driver and tried on a keyboard in
+ *    igordev96/AJAZZ-AK820-Pro-Driver (`docs/01-protocol.md` section 12,
+ *    `docs/02-hardware-tests.md` tests 17 and 22: a power cycle resets it all).
+ *  - PID 800A: captured from the official driver in gohv's `src/protocol.rs`,
+ *    tried on a keyboard in gha-projects/ak820-mac (`docs/pruebas.md`).
+ *
+ * gohv's tool still uses byte 8 for PID 8009, taken over from an older tool
+ * without a capture. The sources disagree on which of [2] and [4] is Win and
+ * which is Alt+Tab; both are 0 here.
  */
 export const sleepDataPacket = (timer: number) => {
   assertSleepTimer(timer)

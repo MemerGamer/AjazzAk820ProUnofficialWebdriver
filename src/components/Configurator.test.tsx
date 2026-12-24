@@ -187,12 +187,14 @@ describe('music mode over the cable', () => {
     screen.getByText(/keyboard was disconnected/)
     screen.getByText(/music mode was cut off/i)
     expect(captures[0].closed).toBe(true)
-    expect(button(/restore lighting/i).disabled).toBe(true)
+    // This page never set the lighting, so it must not promise to restore it.
+    screen.getByText(/which replaces your own/)
+    expect(button(/send the lighting shown/i).disabled).toBe(true)
 
     const back = wiredKeyboard()
     hid.picked = [back]
     await press(/^connect$/i)
-    await press(/restore lighting/i)
+    await press(/send the lighting shown/i)
     expect(parseWiredLog(back.log)).toEqual([0x13])
     expect(screen.queryByText(/music mode was cut off/i)).toBeNull()
   })
@@ -280,9 +282,12 @@ describe('after a crash or reload', () => {
   it('says that music mode was cut off, until the lighting is back', async () => {
     const { view } = await openPage(wiredKeyboard())
     await press(/^connect$/i)
+    await press(/^lighting$/i)
+    await press(/apply lighting/i)
     await press(/^music$/i)
     await press(/start music/i)
     view.unmount()
+    expect(captures[0].closed).toBe(true) // the microphone is off again
 
     const kb = wiredKeyboard()
     const again = await openPage(kb)

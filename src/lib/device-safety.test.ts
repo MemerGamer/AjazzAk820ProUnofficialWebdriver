@@ -51,6 +51,11 @@ describe('reports stay in complete sequences', () => {
       '00 01 00 00 00 00 03 00 02 00 00 00',
       '04 02 00 00 00 00 00 00 00 00 00 00',
     ])
+    // Everything not named in the documented layout stays zero.
+    const settings = new Uint8Array(64)
+    settings.set([0, 1, 0, 0, 0, 0, 3, 0, 2])
+    settings.set([0xaa, 0x55], 62)
+    expect(hex(kb.log[2].data)).toBe(hex(settings))
     expect(kb.log.every((r) => r.kind === 'feature' && r.id === 0 && r.data.length === 64)).toBe(true)
   })
 
@@ -193,6 +198,17 @@ describe('losing the keyboard', () => {
     expect(lost).toHaveBeenCalledExactlyOnceWith('silent')
     expect(kb.log.length).toBeLessThanOrEqual(2)
     expect(kb.opened).toBe(false)
+  })
+
+  it('waits for a slow keyboard', async () => {
+    const kb = wiredKeyboard()
+    installFakeHid(kb)
+    const tab = await openTab()
+    await done(tab.connect(ask))
+    // Linux gives up on a USB transfer after 5 s, so anything below is normal.
+    kb.onSend = () => new Promise((resolve) => setTimeout(resolve, 4900))
+    expect(await done(tab.setLightingMode(LIGHT))).toBe('confirmed')
+    expect(parseWiredLog(kb.log)).toEqual([0x13])
   })
 
   it('can connect again afterwards, by cable or by dongle', async () => {

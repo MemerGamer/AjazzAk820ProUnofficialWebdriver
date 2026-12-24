@@ -26,7 +26,8 @@ directly from the browser via the [WebHID API](https://developer.mozilla.org/doc
   the lighting it applied last.
 - **Auto-sleep** — set the display/lighting sleep timeout (Never / 1 / 5 / 30 min).
   The keyboard takes several settings in one message, so this also puts the key
-  response time, the Fn key mode and the Win key lock back to factory values.
+  response time, the Fn key mode and the Win, Alt+Tab and Alt+F4 locks back to
+  factory values. The keyboard may forget these settings when it is switched off.
 
 ## Requirements
 

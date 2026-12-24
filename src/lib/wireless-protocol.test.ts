@@ -149,6 +149,10 @@ describe('wirelessMusicSpectrumPayload', () => {
     for (let i = 7; i < 24; i++) expect(p[i]).toBe(0)
   })
 
+  it.each([0, 12, 1.5, NaN])('refuses the unknown colour scheme %s', (style) => {
+    expect(() => wirelessMusicSpectrumPayload(style, heights)).toThrow(RangeError)
+  })
+
   it('fits in a single dongle frame with a valid checksum', () => {
     const f = buildWirelessFrame(WirelessCmd.MUSIC_SPECTRUM, wirelessMusicSpectrumPayload(1, heights))
     expect(f[0]).toBe(0x0b)

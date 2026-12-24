@@ -407,6 +407,7 @@ export function Configurator() {
       {restoreNotice && music === 'off' && (
         <RestoreNotice
           reason={restoreNotice}
+          known={loadAppliedLighting() !== null}
           connected={connected}
           disabled={locked}
           onRestore={() =>
@@ -556,12 +557,15 @@ const RESTORE_TEXT: Record<RestoreReason, string> = {
 
 function RestoreNotice({
   reason,
+  known,
   connected,
   disabled,
   onRestore,
   onDismiss,
 }: {
   reason: RestoreReason
+  /** False when this page never set the lighting, so it has none to put back. */
+  known: boolean
   connected: boolean
   disabled: boolean
   onRestore: () => void
@@ -573,6 +577,12 @@ function RestoreNotice({
       className="mt-3 rounded-lg border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"
     >
       <p>{RESTORE_TEXT[reason]}</p>
+      {!known && reason !== 'unknown' && (
+        <p className="mt-1">
+          This page has never set the lighting of your keyboard. It can only
+          send the lighting shown above, which replaces your own.
+        </p>
+      )}
       {!connected && (
         <p className="mt-1">Connect the keyboard to send the lighting again.</p>
       )}
@@ -583,7 +593,7 @@ function RestoreNotice({
           disabled={disabled}
           className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
         >
-          {reason === 'unknown' ? 'Send the lighting shown' : 'Restore lighting'}
+          {known ? 'Restore lighting' : 'Send the lighting shown'}
         </button>
         <button
           type="button"
@@ -1159,8 +1169,9 @@ function SleepPanel({
         </p>
         <p className="mt-1 text-xs text-slate-400">
           The keyboard takes several settings in one message, so this also puts
-          the key response time, the Fn key mode and the Win key lock back to
-          their factory values.
+          the key response time, the Fn key mode and the Win, Alt+Tab and Alt+F4
+          locks back to their factory values. The keyboard may forget all of
+          these when it is switched off; then apply the sleep timer again.
         </p>
       </div>
 
