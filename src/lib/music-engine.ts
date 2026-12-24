@@ -191,7 +191,10 @@ export interface MusicAnalyzerConfig {
   beatMinLevel: number
   /** Beat fires when bass > runningAvg + `beatSensitivity` × mean deviation. */
   beatSensitivity: number
-  /** Minimum gap between beats (refractory period). */
+  /**
+   * Minimum gap between beats (refractory period). At least 334 ms: more than
+   * three flashes a second can trigger seizures (WCAG 2.3.1).
+   */
   beatMinGapMs: number
   /** How fast the beat pulse decays (τ in ms). */
   beatTauMs: number
@@ -220,7 +223,7 @@ export const DEFAULT_ANALYZER_CONFIG: MusicAnalyzerConfig = {
   beatMaxHz: 250,
   beatMinLevel: 0.08,
   beatSensitivity: 1.2,
-  beatMinGapMs: 250,
+  beatMinGapMs: 350,
   beatTauMs: 120,
   beatBoost: 0.35,
   beatEnabled: true,

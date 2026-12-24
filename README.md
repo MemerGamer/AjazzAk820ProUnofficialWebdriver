@@ -123,10 +123,9 @@ per second). Over the
 - **Music mode over the vendor `0xAA` interface** — music mode works over the
   legacy USB interface and the 2.4 GHz dongle (see Features); the third
   transport (`vendor-protocol.ts`) has no decoded music path yet.
-- **Custom LCD images** — the image-upload byte format isn't publicly decoded,
-  and reverse-engineering it would require capturing the Windows software's USB
-  traffic. The LCD clock still works via clock sync.
-- **Key remapping / macros** — not yet decoded for this model.
+- **Custom LCD images, key remapping and macros** — this app does not have them.
+  Other projects have documented the commands, for example
+  [gha-projects/ak820-mac](https://github.com/gha-projects/ak820-mac/blob/main/docs/PROTOCOL.md).
 - **Bluetooth configuration** — the 2.4 GHz dongle covers lighting, clock sync
   and the sleep timer, but Bluetooth is not supported.
 
