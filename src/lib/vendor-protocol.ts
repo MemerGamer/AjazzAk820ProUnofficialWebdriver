@@ -17,6 +17,8 @@
  * wsclx/ak820pro-modder `docs/PROTOCOL.md` for the documented layout.
  */
 
+import { assertLighting } from './protocol'
+
 export const VENDOR_ID = 0x0c45
 /** Wired AK820 Pro (legacy 0xFF13 + vendor 0xFF68 interfaces). */
 export const PRODUCT_ID_WIRED = 0x8009
@@ -107,16 +109,11 @@ export interface VendorLightingOptions {
  * The official driver's slider range is 1–6, while this app's UI uses 0–5,
  * so brightness/speed are shifted by +1.
  */
-export function lightingEffectPayload({
-  mode,
-  r,
-  g,
-  b,
-  rainbow,
-  brightness,
-  speed,
-  direction,
-}: VendorLightingOptions): Uint8Array<ArrayBuffer> {
+export function lightingEffectPayload(
+  opts: VendorLightingOptions,
+): Uint8Array<ArrayBuffer> {
+  assertLighting(opts)
+  const { mode, r, g, b, rainbow, brightness, speed, direction } = opts
   const p = new Uint8Array(16)
   p[0] = mode & 0xff
   p[1] = r & 0xff

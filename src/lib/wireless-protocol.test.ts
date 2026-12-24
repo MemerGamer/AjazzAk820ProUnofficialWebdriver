@@ -114,10 +114,10 @@ describe('wirelessSleepPayload', () => {
     ])
   })
 
-  it('maps No Sleep to 0 and clamps out-of-range values', () => {
+  it('maps No Sleep to 0 and refuses out-of-range values', () => {
     expect(wirelessSleepPayload(0)[6]).toBe(0)
-    expect(wirelessSleepPayload(9)[6]).toBe(3)
-    expect(wirelessSleepPayload(-1)[6]).toBe(0)
+    expect(() => wirelessSleepPayload(9)).toThrow(RangeError)
+    expect(() => wirelessSleepPayload(-1)).toThrow(RangeError)
   })
 
   it('builds a 32-byte frame with a valid checksum', () => {
@@ -147,6 +147,10 @@ describe('wirelessMusicSpectrumPayload', () => {
     expect(p[5]).toBe(6)
     expect(p[6]).toBe(3)
     for (let i = 7; i < 24; i++) expect(p[i]).toBe(0)
+  })
+
+  it.each([0, 12, 1.5, NaN])('refuses the unknown colour scheme %s', (style) => {
+    expect(() => wirelessMusicSpectrumPayload(style, heights)).toThrow(RangeError)
   })
 
   it('fits in a single dongle frame with a valid checksum', () => {

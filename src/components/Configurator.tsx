@@ -13,15 +13,19 @@ import {
 import {
   connect,
   disconnect,
+  isConnected,
+  isUsedByAnotherTab,
   isWebHIDSupported,
   isWirelessTransport,
-  onDisconnected,
+  onConnectionLost,
   sendLiveFrame,
   sendMusicSpectrum,
   setLightingMode,
   setSleepTimer,
+  streamTime,
   supportsClockAndSleep,
   syncTime,
+  type SendResult,
 } from '../lib/device'
 import {
   Directions,
@@ -34,8 +38,12 @@ import {
 } from '../lib/protocol'
 import { EFFECT_DESCRIPTIONS } from '../lib/effects'
 import {
+  loadAppliedLighting,
+  markMusicRunning,
+  saveAppliedLighting,
   useLighting,
   useSleepTimer,
+  wasMusicInterrupted,
   type LightingState,
 } from '../lib/use-lighting'
 import {
@@ -58,7 +66,19 @@ import { KeyboardPreview } from './KeyboardPreview'
 const MUSIC_KEYS = buildMusicKeys(getKeys())
 
 type TabId = 'clock' | 'lighting' | 'music' | 'sleep'
-type Status = { kind: 'idle' | 'busy' | 'ok' | 'error'; message: string }
+type Status = {
+  kind: 'idle' | 'busy' | 'ok' | 'warn' | 'error'
+  message: string
+}
+type MusicState = 'off' | 'starting' | 'on'
+type RunResult = SendResult | 'failed'
+type RunFn = (
+  message: string,
+  fn: () => Promise<SendResult | void>,
+) => Promise<RunResult>
+
+const errorText = (err: unknown) =>
+  (err as { message?: string } | null)?.message || String(err)
 
 /** Everything the Music tab needs to start a session. */
 type MusicStartOptions = {
@@ -92,25 +112,46 @@ export function Configurator() {
   const { lighting, setLighting } = useLighting()
   const [sleep, setSleep] = useSleepTimer()
 
+  // A picked device that doesn't call itself AK820, waiting for a decision.
+  const [unknownDevice, setUnknownDevice] = useState<{
+    name: string
+    decide: (connect: boolean) => void
+  } | null>(null)
+
   // --- Music mode state (opt-in; see MusicPanel) ---
-  const [musicActive, setMusicActive] = useState(false)
+  const [music, setMusic] = useState<MusicState>('off')
   const audioRef = useRef<AudioCapture | null>(null)
   const stopLoopRef = useRef<(() => void) | null>(null)
+  // Counts up on every start and stop, so a start that is still waiting for
+  // the audio prompt notices that it is no longer wanted.
+  const musicSession = useRef(0)
+  /** Why the lighting may still be wrong after music mode, if it may. */
+  const [restoreNotice, setRestoreNotice] = useState<RestoreReason | null>(null)
+  const lostRef = useRef(false)
 
   /** Stop the music loop and close the audio stream (no device I/O). */
   function haltMusic() {
+    musicSession.current++
     stopLoopRef.current?.()
     stopLoopRef.current = null
     audioRef.current?.close()
     audioRef.current = null
-    setMusicActive(false)
+    setMusic('off')
   }
 
   async function handleMusicStart(opts: MusicStartOptions) {
+    haltMusic()
+    const session = musicSession.current
+    setMusic('starting')
     setStatus({ kind: 'busy', message: 'Starting music mode — approve the audio prompt…' })
     try {
       const capture = await startAudioCapture(opts.source, opts.deviceId)
+      if (session !== musicSession.current || !isConnected()) {
+        capture.close()
+        return
+      }
       audioRef.current = capture
+      capture.onEnded(() => void stopMusic('The sound source ended, so music mode stopped.'))
       // The pure analyzer does gating, AGC, tilt compensation, asymmetric
       // smoothing and beat detection (see music-engine.ts + README).
       const analyzer = createMusicAnalyzer({
@@ -118,38 +159,36 @@ export function Configurator() {
         sensitivity: opts.sensitivity,
         beatEnabled: opts.beatPulse,
       })
+      markMusicRunning(true)
+      setRestoreNotice(null)
       stopLoopRef.current = startMusicLoop({
-        transport: wireless ? 'wireless' : 'legacy',
+        transport: isWirelessTransport() ? 'wireless' : 'legacy',
         keys: MUSIC_KEYS,
         hostStyle: opts.style as HostStyle,
         baseColor: hexToRgb(lighting.color),
         dongleStyle: Number(opts.style),
         getBands: createSpectrumBands(capture.analyser, analyzer),
-        sendWired: async (colors) => {
-          await sendLiveFrame(packLiveColors(colors))
-        },
-        sendDongle: async (dongle, heights) => {
-          await sendMusicSpectrum(dongle, heights)
-        },
+        sendWired: (colors) => sendLiveFrame(packLiveColors(colors)),
+        sendDongle: sendMusicSpectrum,
+        onFailed: (err) =>
+          void stopMusic(`Music mode stopped: ${errorText(err)}`),
       })
-      setMusicActive(true)
+      setMusic('on')
       setStatus({
         kind: 'ok',
-        message: `Music mode running (${MUSIC_FRAME_INTERVAL_MS} ms per frame). Click Stop to restore your lighting.`,
+        message: `Music mode running (${MUSIC_FRAME_INTERVAL_MS} ms per frame).`,
       })
     } catch (err) {
+      if (session !== musicSession.current) return
       haltMusic()
-      setStatus({
-        kind: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      })
+      setStatus({ kind: 'error', message: errorText(err) })
     }
   }
 
-  /** Send the given lighting state to the keyboard (used to undo music mode). */
-  function applyLighting(state: LightingState) {
+  /** Send a lighting state and remember it as what the keyboard now has. */
+  async function applyLighting(state: LightingState): Promise<SendResult> {
     const [r, g, b] = hexToRgb(state.color)
-    return setLightingMode({
+    const result = await setLightingMode({
       mode: LightingModes[state.mode],
       r,
       g,
@@ -159,13 +198,58 @@ export function Configurator() {
       speed: state.speed,
       direction: Directions[state.direction],
     })
+    saveAppliedLighting(state)
+    if (result === 'confirmed') {
+      markMusicRunning(false)
+      setRestoreNotice(null)
+    }
+    return result
   }
 
-  async function handleMusicStop() {
+  async function stopMusic(why = 'Music mode stopped.') {
     haltMusic()
-    // Restore the lighting the UI currently shows (single settings write).
-    await run('Restoring lighting', () => applyLighting(lighting))
+    if (!isConnected()) return // the lost-connection handler reports this
+    if (!isWirelessTransport()) {
+      // Live frames are not saved, so the keyboard returns to its own effect.
+      // Writing here would replace that effect with whatever the page shows.
+      markMusicRunning(false)
+      setStatus({
+        kind: 'ok',
+        message: `${why} The keyboard goes back to its saved lighting by itself. If it does not, press Apply lighting on the Lighting tab.`,
+      })
+      return
+    }
+    const applied = loadAppliedLighting()
+    if (!applied) {
+      markMusicRunning(false)
+      setRestoreNotice('unknown')
+      setStatus({ kind: 'ok', message: why })
+      return
+    }
+    const result = await run('Restoring lighting', () => applyLighting(applied))
+    if (result !== 'confirmed') setRestoreNotice('failed')
   }
+
+  // The page was closed or reloaded, or crashed, while music mode was running.
+  useEffect(() => {
+    if (!wasMusicInterrupted()) return
+    let alive = true
+    void isUsedByAnotherTab().then((running) => {
+      if (alive && !running) setRestoreNotice('interrupted')
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  // Leaving the page must not leave the microphone or the loop running.
+  useEffect(
+    () => () => {
+      stopLoopRef.current?.()
+      audioRef.current?.close()
+    },
+    [],
+  )
 
   // WebHID is browser-only; check after mount to stay SSR-safe.
   useEffect(() => {
@@ -184,29 +268,58 @@ export function Configurator() {
   // the 2.4 GHz dongle; the screen's clock is host-driven on that link.
   useEffect(() => {
     if (!connected || !wireless) return
-    void syncTime().catch(() => {})
-    const t = setInterval(() => {
-      void syncTime().catch(() => {})
-    }, 1000)
+    let sending = false
+    const send = () => {
+      if (sending) return
+      sending = true
+      streamTime()
+        .catch(() => {})
+        .finally(() => {
+          sending = false
+        })
+    }
+    send()
+    const t = setInterval(send, 1000)
     return () => clearInterval(t)
   }, [connected, wireless])
 
-  async function run(message: string, fn: () => Promise<void>) {
+  const run: RunFn = async (message, fn) => {
+    lostRef.current = false
     setStatus({ kind: 'busy', message })
     try {
-      await fn()
+      const result = await fn()
+      if (result === 'unconfirmed') {
+        setStatus({
+          kind: 'warn',
+          message: isWirelessTransport()
+            ? `${message}: sent, but the keyboard did not answer. Press a key to wake it, check that its switch is on 2.4G, then try again.`
+            : `${message}: sent, but the keyboard did not confirm it. If nothing changed, wait a few seconds and try again.`,
+        })
+        return result
+      }
       setStatus({ kind: 'ok', message: `${message} — done.` })
+      return 'confirmed'
     } catch (err) {
-      setStatus({
-        kind: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      })
+      // When the connection was lost, that message is already on the page.
+      if (!lostRef.current) setStatus({ kind: 'error', message: errorText(err) })
+      return 'failed'
     }
   }
 
   async function handleConnect() {
     await run('Connecting', async () => {
-      const dev = await connect()
+      const dev = await connect({
+        confirmUnknown: (name) =>
+          new Promise<boolean>((resolve) => {
+            setUnknownDevice({
+              name,
+              decide: (ok) => {
+                setUnknownDevice(null)
+                resolve(ok)
+              },
+            })
+          }),
+      })
       setConnected(true)
       setDeviceName(dev.productName || 'Ajazz AK820 Pro')
       setWireless(isWirelessTransport())
@@ -214,25 +327,46 @@ export function Configurator() {
     })
   }
 
-  async function handleDisconnect() {
-    haltMusic()
-    await disconnect()
+  function showDisconnected() {
     setConnected(false)
     setDeviceName('')
     setWireless(false)
     setUsbOnly(false)
-    setStatus({ kind: 'idle', message: '' })
   }
 
-  // If the keyboard disappears (cable pulled, dongle removed), stop the music
-  // loop immediately — there is nothing left to stream to.
-  useEffect(() => {
-    if (!connected) return
-    return onDisconnected(() => {
-      haltMusic()
-      setStatus({ kind: 'error', message: 'Keyboard disconnected — music mode stopped.' })
-    })
-  }, [connected])
+  async function handleDisconnect() {
+    if (music === 'on') await stopMusic()
+    else haltMusic()
+    try {
+      await disconnect()
+      setStatus({ kind: 'idle', message: '' })
+    } catch (err) {
+      setStatus({ kind: 'error', message: errorText(err) })
+    }
+    showDisconnected()
+  }
+
+  // The keyboard disappeared (cable pulled, dongle removed) or went silent.
+  useEffect(
+    () =>
+      onConnectionLost((reason) => {
+        lostRef.current = true
+        const wasPlaying = stopLoopRef.current !== null
+        haltMusic()
+        showDisconnected()
+        if (wasPlaying) setRestoreNotice('interrupted')
+        setStatus({
+          kind: 'error',
+          message:
+            reason === 'unplugged'
+              ? 'The keyboard was disconnected. Plug the cable or the dongle back in and click Connect.'
+              : 'The keyboard stopped answering, so the connection was closed. Unplug it, plug it back in and click Connect.',
+        })
+      }),
+    [],
+  )
+
+  const locked = !connected || busy || music !== 'off'
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-10">
@@ -263,6 +397,31 @@ export function Configurator() {
         />
       </div>
 
+      {unknownDevice && (
+        <UnknownDeviceNotice
+          name={unknownDevice.name}
+          onDecide={unknownDevice.decide}
+        />
+      )}
+
+      {restoreNotice && music === 'off' && (
+        <RestoreNotice
+          reason={restoreNotice}
+          known={loadAppliedLighting() !== null}
+          connected={connected}
+          disabled={locked}
+          onRestore={() =>
+            void run('Restoring lighting', () =>
+              applyLighting(loadAppliedLighting() ?? lighting),
+            )
+          }
+          onDismiss={() => {
+            markMusicRunning(false)
+            setRestoreNotice(null)
+          }}
+        />
+      )}
+
       {connected && wireless && (
         <div className="mt-3 rounded-lg border border-emerald-600/40 bg-emerald-950/30 px-4 py-2 text-xs text-emerald-200">
           2.4 GHz dongle connected — lighting, clock sync and the sleep timer
@@ -291,7 +450,7 @@ export function Configurator() {
       <section className="mt-4 rounded-xl border border-slate-700 bg-slate-800/40 p-6">
         {tab === 'clock' && (
           <ClockPanel
-            disabled={!connected || busy}
+            disabled={locked}
             usbOnly={usbOnly}
             wireless={wireless}
             run={run}
@@ -300,8 +459,10 @@ export function Configurator() {
         )}
         {tab === 'lighting' && (
           <LightingPanel
-            disabled={!connected || busy}
-            run={run}
+            disabled={locked}
+            onApply={() =>
+              void run('Applying lighting', () => applyLighting(lighting))
+            }
             lighting={lighting}
             setLighting={setLighting}
           />
@@ -311,15 +472,16 @@ export function Configurator() {
             connected={connected}
             wireless={wireless}
             usbOnly={usbOnly}
-            active={musicActive}
+            state={music}
+            busy={busy}
             baseColor={lighting.color}
             onStart={handleMusicStart}
-            onStop={handleMusicStop}
+            onStop={() => void stopMusic()}
           />
         )}
         {tab === 'sleep' && (
           <SleepPanel
-            disabled={!connected || busy}
+            disabled={locked}
             usbOnly={usbOnly}
             run={run}
             value={sleep}
@@ -327,6 +489,13 @@ export function Configurator() {
           />
         )}
       </section>
+
+      {music === 'on' && tab !== 'music' && (
+        <p className="mt-4 text-center text-xs text-amber-300">
+          Music mode is running. Stop it on the Music tab to change other
+          settings.
+        </p>
+      )}
 
       <StatusLine status={status} />
 
@@ -371,6 +540,109 @@ function UnsupportedNotice() {
     <div className="mb-6 rounded-lg border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200">
       Your browser doesn&apos;t support WebHID. Use Chrome, Edge, or another
       Chromium-based browser over HTTPS or localhost.
+    </div>
+  )
+}
+
+type RestoreReason = 'interrupted' | 'failed' | 'unknown'
+
+const RESTORE_TEXT: Record<RestoreReason, string> = {
+  interrupted:
+    'Music mode was cut off (the page was closed or reloaded, or the connection was lost), so this page could not put your lighting back. Over the cable the keyboard normally returns to its saved lighting by itself; over 2.4 GHz it may not.',
+  failed:
+    'Music mode stopped, but the keyboard did not confirm that it took your lighting back.',
+  unknown:
+    'Music mode stopped. This page has never set the lighting of your keyboard, so it does not know what to put back. If the keyboard does not return to its own lighting, send the one shown above.',
+}
+
+function RestoreNotice({
+  reason,
+  known,
+  connected,
+  disabled,
+  onRestore,
+  onDismiss,
+}: {
+  reason: RestoreReason
+  /** False when this page never set the lighting, so it has none to put back. */
+  known: boolean
+  connected: boolean
+  disabled: boolean
+  onRestore: () => void
+  onDismiss: () => void
+}) {
+  return (
+    <div
+      role="alert"
+      className="mt-3 rounded-lg border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"
+    >
+      <p>{RESTORE_TEXT[reason]}</p>
+      {!known && reason !== 'unknown' && (
+        <p className="mt-1">
+          This page has never set the lighting of your keyboard. It can only
+          send the lighting shown above, which replaces your own.
+        </p>
+      )}
+      {!connected && (
+        <p className="mt-1">Connect the keyboard to send the lighting again.</p>
+      )}
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={onRestore}
+          disabled={disabled}
+          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-600 disabled:opacity-50"
+        >
+          {known ? 'Restore lighting' : 'Send the lighting shown'}
+        </button>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="rounded-md bg-slate-700 px-3 py-2 font-medium text-slate-100 transition hover:bg-slate-600"
+        >
+          My lighting is fine
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function UnknownDeviceNotice({
+  name,
+  onDecide,
+}: {
+  name: string
+  onDecide: (connect: boolean) => void
+}) {
+  return (
+    <div
+      role="alert"
+      className="mt-3 rounded-lg border border-amber-600/50 bg-amber-950/40 px-4 py-3 text-sm text-amber-200"
+    >
+      <p>
+        {name
+          ? `This device calls itself \u201c${name}\u201d, not AK820.`
+          : 'This device does not say what it is.'}{' '}
+        Other keyboards use the same USB numbers, and these commands could
+        change their settings in unexpected ways. Continue only if this is an
+        Ajazz AK820 Pro. Nothing has been sent yet.
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => onDecide(false)}
+          className="rounded-md bg-slate-700 px-3 py-2 font-medium text-slate-100 transition hover:bg-slate-600"
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          onClick={() => onDecide(true)}
+          className="rounded-md bg-amber-700 px-3 py-2 font-medium text-white transition hover:bg-amber-600"
+        >
+          It is an AK820 Pro, connect
+        </button>
+      </div>
     </div>
   )
 }
@@ -433,8 +705,6 @@ function ConnectionBar({
     </div>
   )
 }
-
-type RunFn = (message: string, fn: () => Promise<void>) => Promise<void>
 
 function ClockPanel({
   disabled,
@@ -532,31 +802,15 @@ function ClockPanel({
 
 function LightingPanel({
   disabled,
-  run,
+  onApply,
   lighting,
   setLighting,
 }: {
   disabled: boolean
-  run: RunFn
+  onApply: () => void
   lighting: LightingState
   setLighting: (next: Partial<LightingState>) => void
 }) {
-  function apply() {
-    const [r, g, b] = hexToRgb(lighting.color)
-    return run('Applying lighting', () =>
-      setLightingMode({
-        mode: LightingModes[lighting.mode],
-        r,
-        g,
-        b,
-        rainbow: lighting.rainbow,
-        brightness: lighting.brightness,
-        speed: lighting.speed,
-        direction: Directions[lighting.direction],
-      }),
-    )
-  }
-
   return (
     <div className="space-y-5">
       <div>
@@ -636,7 +890,7 @@ function LightingPanel({
       <button
         type="button"
         disabled={disabled}
-        onClick={apply}
+        onClick={onApply}
         className="w-full rounded-md bg-indigo-500 px-4 py-3 font-medium text-white transition hover:bg-indigo-400 disabled:opacity-50"
       >
         Apply lighting
@@ -649,7 +903,8 @@ function MusicPanel({
   connected,
   wireless,
   usbOnly,
-  active,
+  state,
+  busy,
   baseColor,
   onStart,
   onStop,
@@ -657,7 +912,8 @@ function MusicPanel({
   connected: boolean
   wireless: boolean
   usbOnly: boolean
-  active: boolean
+  state: MusicState
+  busy: boolean
   baseColor: string
   onStart: (opts: MusicStartOptions) => void
   onStop: () => void
@@ -692,6 +948,7 @@ function MusicPanel({
   }, [source])
 
   const disabled = !connected || usbOnly
+  const active = state !== 'off'
   const styles = wireless ? DONGLE_MUSIC_STYLES : HOST_MUSIC_STYLES
   const style = wireless ? String(dongleStyle) : hostStyle
 
@@ -803,7 +1060,7 @@ function MusicPanel({
         </Field>
       </div>
 
-      {active ? (
+      {state === 'on' ? (
         <button
           type="button"
           onClick={onStop}
@@ -815,7 +1072,9 @@ function MusicPanel({
       ) : (
         <button
           type="button"
-          disabled={disabled || (source === 'device' && !deviceId)}
+          disabled={
+            disabled || busy || active || (source === 'device' && !deviceId)
+          }
           onClick={() =>
             onStart({
               source,
@@ -876,8 +1135,10 @@ pactl move-sink-input INDEX ajazz_music    # send only Spotify there`}
       <p className="text-xs text-slate-500">
         Experimental and opt-in. Frames are streamed to the keyboard&apos;s LED
         RAM (20 per second, skipped while silent) and are not written to its
-        saved settings — stopping restores the lighting from the Lighting tab,
-        and unplugging the keyboard stops the stream. As with the vendor
+        saved settings. {wireless
+          ? 'Stopping sends back the lighting this page applied last.'
+          : 'When the frames stop, the keyboard returns to its saved lighting.'}{' '}
+        As with the vendor
         software&apos;s own music mode, this path hasn&apos;t been verified on
         every hardware revision.
       </p>
@@ -903,7 +1164,14 @@ function SleepPanel({
       <div>
         <h2 className="text-lg font-semibold text-slate-100">Auto-sleep</h2>
         <p className="mt-1 text-sm text-slate-400">
-          How long the keyboard waits before turning off the display/lighting.
+          How long the keyboard waits before turning off the display/lighting
+          when it runs on battery.
+        </p>
+        <p className="mt-1 text-xs text-slate-400">
+          The keyboard takes several settings in one message, so this also puts
+          the key response time, the Fn key mode and the Win, Alt+Tab and Alt+F4
+          locks back to their factory values. The keyboard may forget all of
+          these when it is switched off; then apply the sleep timer again.
         </p>
       </div>
 
@@ -996,6 +1264,7 @@ function StatusLine({ status }: { status: Status }) {
   const colour = {
     busy: 'text-slate-300',
     ok: 'text-emerald-400',
+    warn: 'text-amber-300',
     error: 'text-red-400',
     idle: '',
   }[status.kind]

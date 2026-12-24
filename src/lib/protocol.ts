@@ -10,8 +10,8 @@
  *   - gohv/EPOMAKER-Ajazz-AK820-Pro (Rust) — lighting/time/sleep byte layouts
  *   - KyleBoyer/TFTTimeSync-node (Node.js) — verified command sequences
  *
- * Connect the keyboard via USB-C (wired) to configure it; the 2.4GHz dongle /
- * Bluetooth modes are not supported here.
+ * This file covers the USB-C cable only; the 2.4 GHz dongle has its own format
+ * in `wireless-protocol.ts`.
  */
 
 export const VENDOR_ID = 0x0c45
@@ -61,7 +61,7 @@ export type LightingModeName = keyof typeof LightingModes
 export const Directions = { Left: 0, Down: 1, Up: 2, Right: 3 } as const
 export type DirectionName = keyof typeof Directions
 
-/** Auto-sleep timeout options (payload byte 8 of the sleep data packet). */
+/** Auto-sleep timeout options (byte 6 of the system settings packet). */
 export const SleepTimers = {
   Never: 0,
   '1 minute': 1,
@@ -71,6 +71,47 @@ export const SleepTimers = {
 export type SleepTimerName = keyof typeof SleepTimers
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n))
+
+const isByteIn = (n: number, lo: number, hi: number) =>
+  Number.isInteger(n) && n >= lo && n <= hi
+
+/**
+ * Refuse values the keyboard has no documented meaning for. Without this a
+ * bad value (say, from old saved settings) is silently cut to one byte and
+ * sent. Brightness and speed are clamped by the packet builders instead.
+ */
+export function assertLighting(o: LightingOptions): void {
+  const ok =
+    isByteIn(o.mode, 0, 0x13) &&
+    isByteIn(o.direction, 0, 3) &&
+    [o.r, o.g, o.b].every((c) => isByteIn(c, 0, 255)) &&
+    Number.isFinite(o.brightness) &&
+    Number.isFinite(o.speed)
+  if (!ok) {
+    throw new RangeError(
+      'These lighting settings are not valid, so nothing was sent. Pick the effect again.',
+    )
+  }
+}
+
+/** The four timeouts in `SleepTimers` are the only documented values. */
+export function assertSleepTimer(timer: number): void {
+  if (!isByteIn(timer, 0, 3)) {
+    throw new RangeError(
+      'This sleep time is not valid, so nothing was sent. Pick one from the list.',
+    )
+  }
+}
+
+/** The year travels as one byte (year - 2000). */
+export function assertClockDate(date: Date): void {
+  const year = date.getFullYear()
+  if (!(year >= 2000 && year <= 2099)) {
+    throw new RangeError(
+      "Your computer's date looks wrong, so it was not sent. Set the computer's clock first.",
+    )
+  }
+}
 // Backed by a plain ArrayBuffer so it satisfies WebHID's `BufferSource`.
 const packet = (): Uint8Array<ArrayBuffer> => new Uint8Array(PACKET_LENGTH)
 
@@ -119,6 +160,7 @@ export const configureSleepPacket = () => {
 
 /** Clock sync data: encodes a local Date for the keyboard's LCD clock. */
 export const timeDataPacket = (date: Date) => {
+  assertClockDate(date)
   const p = packet()
   p[0] = 0x00
   p[1] = 0x01
@@ -147,33 +189,56 @@ export interface LightingOptions {
   direction: number
 }
 
-export const lightingDataPacket = ({
-  mode,
-  r,
-  g,
-  b,
-  rainbow,
-  brightness,
-  speed,
-  direction,
-}: LightingOptions) => {
+export const lightingDataPacket = (opts: LightingOptions) => {
+  assertLighting(opts)
+  const { mode, r, g, b, rainbow, brightness, speed, direction } = opts
   const p = packet()
   p[0] = mode // report payload byte 0 carries the effect id
   p[1] = r
   p[2] = g
   p[3] = b
   p[8] = rainbow ? 1 : 0
-  p[9] = clamp(brightness, 0, MAX_BRIGHTNESS)
-  p[10] = clamp(speed, 0, MAX_SPEED)
+  p[9] = clamp(Math.round(brightness), 0, MAX_BRIGHTNESS)
+  p[10] = clamp(Math.round(speed), 0, MAX_SPEED)
   p[11] = direction
   p[14] = 0x55
   p[15] = 0xaa
   return p
 }
 
+/** Key response (debounce) level 1-5; 2 is the official driver's default. */
+export const DEFAULT_KEY_RESPONSE = 2
+
+/**
+ * System settings data. One packet carries several settings at once and the
+ * keyboard cannot report them back:
+ *
+ *   [1] 0x01, [2..4] Win, Alt+F4 and Alt+Tab locks, [5] Fn mode,
+ *   [6] sleep timeout 0-3, [8] key response time 1-5, [62..63] AA 55
+ *
+ * So setting the sleep timeout also puts the other fields back to the official
+ * driver's defaults, exactly like `wirelessSleepPayload()` does.
+ *
+ * Early tools (and this app, before) wrote the timeout to byte 8. That set the
+ * key response time instead, and the zero in byte 6 meant "never sleep":
+ * https://github.com/gohv/EPOMAKER-Ajazz-AK820-Pro/issues/4. Sources:
+ *
+ *  - PID 8009: captured from the official driver and tried on a keyboard in
+ *    igordev96/AJAZZ-AK820-Pro-Driver (`docs/01-protocol.md` section 12,
+ *    `docs/02-hardware-tests.md` tests 17 and 22: a power cycle resets it all).
+ *  - PID 800A: captured from the official driver in gohv's `src/protocol.rs`,
+ *    tried on a keyboard in gha-projects/ak820-mac (`docs/pruebas.md`).
+ *
+ * gohv's tool still uses byte 8 for PID 8009, taken over from an older tool
+ * without a capture. The sources disagree on which of [2] and [4] is Win and
+ * which is Alt+Tab; both are 0 here.
+ */
 export const sleepDataPacket = (timer: number) => {
+  assertSleepTimer(timer)
   const p = packet()
-  p[8] = timer
+  p[1] = 0x01
+  p[6] = timer
+  p[8] = DEFAULT_KEY_RESPONSE
   p[62] = 0xaa
   p[63] = 0x55
   return p
