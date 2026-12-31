@@ -55,7 +55,7 @@
       "tar": "^8.0.2"
     },
     "@vercel/nft": {
-      "glob": "^14.0.6"
+      "glob": "^15.0.20"
     },
     "@netlify/zip-it-and-ship-it": {
       "minimatch": "^11.0.10"
